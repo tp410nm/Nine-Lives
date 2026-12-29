@@ -55,9 +55,9 @@ import com.example.ui.theme.parseHexColor
 
 @Composable
 fun UnifiedLogo(
+    modifier: Modifier = Modifier,
     size: Dp = 32.dp,
-    showWordmark: Boolean = true,
-    modifier: Modifier = Modifier
+    showWordmark: Boolean = true
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -100,7 +100,7 @@ fun UnifiedLogo(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "Unified Drive Console",
+                    text = "9-Drive Vault",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -114,8 +114,8 @@ fun AccountAvatar(
     displayName: String,
     avatarUrl: String?,
     accentColorHex: String,
-    size: Dp = 36.dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    size: Dp = 36.dp
 ) {
     val accent = parseHexColor(accentColorHex)
     val initials = displayName
@@ -169,7 +169,7 @@ fun PoolAllocationBar(
         var startX = 0f
         val verified = accounts.filter {
             it.accountStatus != AccountStatus.DISCONNECTED &&
-                it.resolvedQuotaStatus == QuotaStatus.VERIFIED &&
+                it.resolvedQuotaStatus.isQuotaKnown &&
                 it.quotaLimitBytes > 0L
         }
         for (acct in verified) {
@@ -232,10 +232,10 @@ fun QuotaStatusBadge(quotaStatus: QuotaStatus, modifier: Modifier = Modifier) {
 @Composable
 fun InlineBanner(
     text: String,
+    modifier: Modifier = Modifier,
     isError: Boolean = false,
     isWarning: Boolean = false,
-    onDismiss: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    onDismiss: (() -> Unit)? = null
 ) {
     val (bg, fg, icon) = when {
         isError -> Triple(StatusRedSoft, StatusRed, Icons.Outlined.ErrorOutline)
@@ -284,8 +284,8 @@ fun EmptyStateCard(
     icon: ImageVector,
     title: String,
     description: String,
-    action: @Composable (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    action: @Composable (() -> Unit)? = null
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,

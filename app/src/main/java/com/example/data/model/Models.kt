@@ -14,10 +14,10 @@ const val MAX_CONNECTED_ACCOUNTS = 9
 const val DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
 
 enum class RoutingStrategy(val label: String, val description: String) {
-    AUTOMATIC("Automatic (Balanced)", "Prefers primary account when healthy, then balances across verified free capacity."),
-    MOST_FREE_SPACE("Most Free Space", "Always selects the connected account with the largest verified remaining bytes."),
-    LEAST_USED("Least Used", "Spreads files to the account with the lowest utilization percentage."),
-    MANUAL("Manual Selection", "Requires choosing a target Google Drive account for each upload.");
+    AUTOMATIC("Balanced", "Primary first, then balanced"),
+    MOST_FREE_SPACE("Most Free", "Largest free quota"),
+    LEAST_USED("Least Used", "Lowest usage percent"),
+    MANUAL("Manual", "Pick Drive per upload");
 
     companion object {
         fun fromRaw(raw: String?): RoutingStrategy =
@@ -27,9 +27,9 @@ enum class RoutingStrategy(val label: String, val description: String) {
 
 enum class AccountStatus(val label: String) {
     READY("Ready"),
-    NEEDS_REAUTH("Re-auth Needed"),
+    NEEDS_REAUTH("Re-auth"),
     DISCONNECTED("Disconnected"),
-    RATE_LIMITED("Rate Limited"),
+    RATE_LIMITED("Limited"),
     ERROR("Error");
 
     companion object {
@@ -44,6 +44,8 @@ enum class QuotaStatus(val label: String) {
     UNAVAILABLE("Unavailable"),
     FULL("Full");
 
+    val isQuotaKnown: Boolean get() = this == VERIFIED || this == FULL
+
     companion object {
         fun fromRaw(raw: String?): QuotaStatus =
             entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: UNKNOWN
@@ -54,7 +56,7 @@ enum class SyncState(val label: String) {
     IDLE("Idle"),
     SYNCING("Syncing"),
     SYNCED("Synced"),
-    ERROR("Sync Error");
+    ERROR("Error");
 
     companion object {
         fun fromRaw(raw: String?): SyncState =
@@ -84,7 +86,7 @@ enum class UploadStatus(val label: String) {
     ROUTING("Routing"),
     UPLOADING("Uploading"),
     PAUSED("Paused"),
-    COMPLETED("Completed"),
+    COMPLETED("Done"),
     FAILED("Failed"),
     CANCELLED("Cancelled");
 
@@ -98,7 +100,7 @@ enum class UploadStatus(val label: String) {
 
 enum class AuditSeverity(val label: String) {
     INFO("Info"),
-    WARNING("Warning"),
+    WARNING("Warn"),
     ERROR("Error");
 
     companion object {
@@ -108,11 +110,11 @@ enum class AuditSeverity(val label: String) {
 }
 
 enum class FileSortOption(val label: String) {
-    MODIFIED_DESC("Newest Modified"),
-    NAME_ASC("Name (A–Z)"),
-    NAME_DESC("Name (Z–A)"),
-    SIZE_DESC("Largest First"),
-    SIZE_ASC("Smallest First")
+    MODIFIED_DESC("Newest"),
+    NAME_ASC("Name A–Z"),
+    NAME_DESC("Name Z–A"),
+    SIZE_DESC("Largest"),
+    SIZE_ASC("Smallest")
 }
 
 @Keep
@@ -158,7 +160,7 @@ data class StorageAccountDoc(
     val resolvedQuotaStatus: QuotaStatus get() = QuotaStatus.fromRaw(quotaStatus)
     val resolvedSyncState: SyncState get() = SyncState.fromRaw(syncState)
     val usageFraction: Float
-        get() = if (resolvedQuotaStatus == QuotaStatus.VERIFIED && quotaLimitBytes > 0L) {
+        get() = if (resolvedQuotaStatus.isQuotaKnown && quotaLimitBytes > 0L) {
             (quotaUsageBytes.toDouble() / quotaLimitBytes.toDouble()).coerceIn(0.0, 1.0).toFloat()
         } else 0f
 }

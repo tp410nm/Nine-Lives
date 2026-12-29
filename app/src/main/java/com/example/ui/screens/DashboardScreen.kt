@@ -62,8 +62,11 @@ fun DashboardScreen(
     accounts: List<StorageAccountDoc>,
     files: List<UnifiedFileDoc>,
     uploads: List<UploadSessionDoc>,
+    isGuest: Boolean,
+    isConnectingGoogle: Boolean,
     isSyncingAll: Boolean,
     isOAuthConfigured: Boolean,
+    onConnectGoogle: () -> Unit,
     onConnectAccount: () -> Unit,
     onSyncAll: () -> Unit,
     onUploadClick: () -> Unit,
@@ -88,10 +91,41 @@ fun DashboardScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (isGuest) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Guest mode", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                            Text("Link Google to sync", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f))
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Button(
+                            onClick = onConnectGoogle,
+                            enabled = !isConnectingGoogle,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.testTag("dashboard_connect_google_button")
+                        ) {
+                            Text(if (isConnectingGoogle) "..." else "Connect", maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
         if (!isOAuthConfigured) {
             item {
                 InlineBanner(
-                    text = "Set GOOGLE_DRIVE_OAUTH_CLIENT_ID in the AI Studio Secrets panel to connect live Google Drive accounts.",
+                    text = "Drive OAuth not configured.",
                     isWarning = true
                 )
             }
@@ -113,12 +147,12 @@ fun DashboardScreen(
                     ) {
                         Column {
                             Text(
-                                text = "Virtual Storage Pool",
+                                text = "Storage Pool",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "${summary.readyAccounts} ready · ${summary.totalAccounts} / $MAX_CONNECTED_ACCOUNTS connected",
+                                text = "${summary.readyAccounts} ready · ${summary.totalAccounts}/$MAX_CONNECTED_ACCOUNTS Drives",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -150,7 +184,7 @@ fun DashboardScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Verified available space",
+                                text = "Available",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = StatusEmerald,
                                 fontWeight = FontWeight.Medium
@@ -164,7 +198,7 @@ fun DashboardScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = "Total verified capacity",
+                                text = "Used / Total",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -178,7 +212,7 @@ fun DashboardScreen(
 
                     if (summary.unverifiedAccounts > 0) {
                         Text(
-                            text = "${summary.unverifiedAccounts} account(s) have unverified quota and are excluded from available capacity calculations.",
+                            text = "${summary.unverifiedAccounts} unverified excluded",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -220,7 +254,7 @@ fun DashboardScreen(
                         Icon(Icons.Outlined.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
                     Spacer(Modifier.width(6.dp))
-                    Text("Sync All", maxLines = 1)
+                    Text("Sync", maxLines = 1)
                 }
             }
         }
@@ -244,8 +278,8 @@ fun DashboardScreen(
                     modifier = Modifier.weight(1f).clickable { onOpenFilesTab() }
                 )
                 MetricTile(
-                    label = "Uploads",
-                    value = if (activeUploadsCount > 0) "$activeUploadsCount active" else uploads.size.toString(),
+                    label = if (activeUploadsCount > 0) "Active" else "Uploads",
+                    value = if (activeUploadsCount > 0) activeUploadsCount.toString() else uploads.size.toString(),
                     icon = Icons.Outlined.CloudUpload,
                     modifier = Modifier.weight(1f).clickable { onOpenUploadsSheet() }
                 )
@@ -259,7 +293,7 @@ fun DashboardScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Connected Accounts", style = MaterialTheme.typography.titleMedium)
+                Text("Drives", style = MaterialTheme.typography.titleMedium)
                 TextButton(onClick = onOpenAccountsTab) { Text("Manage") }
             }
         }
@@ -268,8 +302,8 @@ fun DashboardScreen(
             item {
                 EmptyStateCard(
                     icon = Icons.Outlined.Cloud,
-                    title = "No Google Drive accounts connected",
-                    description = "Connect up to nine independent Google Drive accounts to combine their storage into one virtual filesystem.",
+                    title = "No Drives yet",
+                    description = "Connect up to 9 Google Drives.",
                     action = {
                         Button(
                             onClick = onConnectAccount,
@@ -277,7 +311,7 @@ fun DashboardScreen(
                         ) {
                             Icon(Icons.Outlined.AddCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Connect Google Drive")
+                            Text("Connect Drive")
                         }
                     }
                 )

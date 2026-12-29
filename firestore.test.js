@@ -5,16 +5,27 @@ const {
 } = require("@firebase/rules-unit-testing");
 const { test, before, after, beforeEach } = require("node:test");
 const fs = require("node:fs");
+const firebase = require("firebase/compat/app");
+require("firebase/compat/firestore");
 
 let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const ALICE_UID = "alice_123";
 const BOB_UID = "bob_456";
+const ANON_UID = "anon_789";
 
 const [emulatorHost, emulatorPortStr] = (
   process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085"
 ).split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
+
+function serverTs() {
+  return firebase.firestore.FieldValue.serverTimestamp();
+}
+
+function pastDate(offsetMs = 5000) {
+  return new Date(Date.now() - offsetMs);
+}
 
 before(async () => {
   const rules = fs.readFileSync("./firestore.rules", "utf8");
@@ -36,10 +47,6 @@ beforeEach(async () => {
   if (testEnv) await testEnv.clearFirestore();
 });
 
-function pastDate(offsetMs = 5000) {
-  return new Date(Date.now() - offsetMs);
-}
-
 test("Unauthenticated user cannot read or write any user collection", async () => {
   const db = testEnv.unauthenticatedContext().firestore();
   await assertFails(db.collection("users").doc(ALICE_UID).get());
@@ -57,16 +64,38 @@ test("Unauthenticated user cannot read or write any user collection", async () =
       sizeBytes: 1024,
       virtualPath: "/secret.pdf",
       trashed: false,
-      createdAt: pastDate(),
-      updatedAt: pastDate(),
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
     })
   );
 });
 
-test("UserProfile: owner create, partial update, immutable fields, and cross-user denial", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  const created = pastDate(10000);
+test("UserProfile: verified email binding, anonymous guest linking, immutable fields, and cross-user denial", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+    firebase: { sign_in_provider: "google.com" },
+  }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, {
+    email: "bob@example.com",
+    email_verified: true,
+    firebase: { sign_in_provider: "google.com" },
+  }).firestore();
+  const anonDb = testEnv.authenticatedContext(ANON_UID, {
+    firebase: { sign_in_provider: "anonymous" },
+  }).firestore();
+
+  // Reject spoofed email for verified Google user
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "spoofed@example.com",
+      displayName: "Alice",
+      routingStrategy: "AUTOMATIC",
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
+    })
+  );
 
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).set({
@@ -74,8 +103,40 @@ test("UserProfile: owner create, partial update, immutable fields, and cross-use
       email: "alice@example.com",
       displayName: "Alice",
       routingStrategy: "AUTOMATIC",
-      createdAt: created,
-      updatedAt: created,
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
+    })
+  );
+
+  // Anonymous guest onboarding succeeds with guest-<uid>@local.invalid
+  await assertSucceeds(
+    anonDb.collection("users").doc(ANON_UID).set({
+      userId: ANON_UID,
+      email: `guest-${ANON_UID}@local.invalid`,
+      displayName: "Guest",
+      routingStrategy: "AUTOMATIC",
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
+    })
+  );
+  // Anonymous guest cannot spoof a non-guest email
+  await assertFails(
+    anonDb.collection("users").doc(ANON_UID).update({
+      email: "someone@example.com",
+      updatedAt: serverTs(),
+    })
+  );
+  // Linking anonymous UID to verified Google account can update email
+  const linkedAnonDb = testEnv.authenticatedContext(ANON_UID, {
+    email: "linked@example.com",
+    email_verified: true,
+    firebase: { sign_in_provider: "google.com" },
+  }).firestore();
+  await assertSucceeds(
+    linkedAnonDb.collection("users").doc(ANON_UID).update({
+      email: "linked@example.com",
+      displayName: "Linked User",
+      updatedAt: serverTs(),
     })
   );
 
@@ -83,7 +144,7 @@ test("UserProfile: owner create, partial update, immutable fields, and cross-use
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).update({
       routingStrategy: "MOST_FREE_SPACE",
-      updatedAt: pastDate(1000),
+      updatedAt: serverTs(),
     })
   );
 
@@ -91,7 +152,7 @@ test("UserProfile: owner create, partial update, immutable fields, and cross-use
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).update({
       routingStrategy: "most_free_space",
-      updatedAt: pastDate(500),
+      updatedAt: serverTs(),
     })
   );
 
@@ -99,11 +160,11 @@ test("UserProfile: owner create, partial update, immutable fields, and cross-use
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).update({
       createdAt: pastDate(500),
-      updatedAt: pastDate(500),
+      updatedAt: serverTs(),
     })
   );
 
-  // Reject future timestamp
+  // Reject future / non-server timestamp
   await assertFails(
     aliceDb.collection("users").doc(ALICE_UID).update({
       displayName: "Alice Future",
@@ -116,15 +177,14 @@ test("UserProfile: owner create, partial update, immutable fields, and cross-use
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).update({
       displayName: "Hijacked",
-      updatedAt: pastDate(500),
+      updatedAt: serverTs(),
     })
   );
 });
 
-test("StorageAccount: blocks OAuth token injection & supports non-destructive disconnect", async () => {
+test("StorageAccount: blocks token injection, enforces immutable googleEmail, supports disconnect", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  const created = pastDate(10000);
 
   // Valid create (no tokens, no `id` field)
   await assertSucceeds(
@@ -140,8 +200,16 @@ test("StorageAccount: blocks OAuth token injection & supports non-destructive di
       availableBytes: 13000000000,
       syncState: "SYNCED",
       primaryAccount: true,
-      createdAt: created,
-      updatedAt: created,
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
+    })
+  );
+
+  // Reject mutating googleEmail on existing accountId
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("storageAccounts").doc("acc_1").update({
+      googleEmail: "different@gmail.com",
+      updatedAt: serverTs(),
     })
   );
 
@@ -160,8 +228,8 @@ test("StorageAccount: blocks OAuth token injection & supports non-destructive di
       syncState: "IDLE",
       primaryAccount: false,
       refreshToken: "should-be-blocked",
-      createdAt: created,
-      updatedAt: created,
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
     })
   );
 
@@ -180,8 +248,8 @@ test("StorageAccount: blocks OAuth token injection & supports non-destructive di
       availableBytes: 0,
       syncState: "IDLE",
       primaryAccount: false,
-      createdAt: created,
-      updatedAt: created,
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
     })
   );
 
@@ -191,7 +259,7 @@ test("StorageAccount: blocks OAuth token injection & supports non-destructive di
       status: "DISCONNECTED",
       primaryAccount: false,
       syncState: "IDLE",
-      updatedAt: pastDate(500),
+      updatedAt: serverTs(),
     })
   );
 
@@ -205,9 +273,27 @@ test("StorageAccount: blocks OAuth token injection & supports non-destructive di
   );
 });
 
-test("Folders, Files, UploadSessions & Append-Only AuditLogs enforce parity and ownership", async () => {
+test("Folders, Files, UploadSessions & Append-Only AuditLogs enforce parity, integrity, and state machine", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const created = pastDate(10000);
+
+  // Seed parent account before creating folders/files (required by existsAfter)
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("storageAccounts").doc("acc_1").set({
+      userId: ALICE_UID,
+      googleEmail: "drive1@gmail.com",
+      displayName: "Drive One",
+      accountColor: "#2563EB",
+      status: "READY",
+      quotaStatus: "VERIFIED",
+      quotaLimitBytes: 15000000000,
+      quotaUsageBytes: 0,
+      availableBytes: 15000000000,
+      syncState: "IDLE",
+      primaryAccount: true,
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
+    })
+  );
 
   // Folder create & rename
   const folderRef = aliceDb.collection("users").doc(ALICE_UID).collection("folders").doc("fld_abc");
@@ -219,12 +305,16 @@ test("Folders, Files, UploadSessions & Append-Only AuditLogs enforce parity and 
       name: "Projects",
       virtualPath: "/Projects",
       trashed: false,
-      createdAt: created,
-      updatedAt: created,
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
     })
   );
+  // Reject self-parenting folder
+  await assertFails(
+    folderRef.update({ parentFolderId: "fld_abc", updatedAt: serverTs() })
+  );
   await assertSucceeds(
-    folderRef.update({ name: "Work Projects", virtualPath: "/Work Projects", updatedAt: pastDate(500) })
+    folderRef.update({ name: "Work Projects", virtualPath: "/Work Projects", updatedAt: serverTs() })
   );
 
   // File create & trash update
@@ -241,19 +331,41 @@ test("Folders, Files, UploadSessions & Append-Only AuditLogs enforce parity and 
       folderId: "fld_abc",
       providerParentId: "drv_folder_1",
       virtualPath: "/Work Projects/spec.pdf",
+      webViewLink: "https://drive.google.com/file/d/drv_file_1/view",
       trashed: false,
       driveModifiedEpochMs: Date.now() - 10000,
-      createdAt: created,
-      updatedAt: created,
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
     })
+  );
+  // Reject non-HTTPS webViewLink
+  await assertFails(
+    fileRef.update({ webViewLink: "javascript:alert(1)", updatedAt: serverTs() })
   );
   // Reject changing providerFileId (immutable)
   await assertFails(
-    fileRef.update({ providerFileId: "tampered", updatedAt: pastDate(500) })
+    fileRef.update({ providerFileId: "tampered", updatedAt: serverTs() })
   );
   // Valid trash toggle
   await assertSucceeds(
-    fileRef.update({ trashed: true, trashedAt: pastDate(500), updatedAt: pastDate(500) })
+    fileRef.update({ trashed: true, trashedAt: serverTs(), updatedAt: serverTs() })
+  );
+
+  // Reject unverified email claim (fail closed)
+  const unverifiedDb = testEnv.authenticatedContext("unv_1", {
+    email: "unverified@example.com",
+    email_verified: false,
+    firebase: { sign_in_provider: "password" },
+  }).firestore();
+  await assertFails(
+    unverifiedDb.collection("users").doc("unv_1").set({
+      userId: "unv_1",
+      email: "unverified@example.com",
+      displayName: "Unverified",
+      routingStrategy: "AUTOMATIC",
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
+    })
   );
 
   // UploadSession create & progress update
@@ -265,15 +377,53 @@ test("Folders, Files, UploadSessions & Append-Only AuditLogs enforce parity and 
       mimeType: "video/mp4",
       totalBytes: 10000,
       uploadedBytes: 0,
+      targetAccountId: "acc_1",
       status: "QUEUED",
       retryCount: 0,
       dedupeKey: "upl_abc",
-      createdAt: created,
-      updatedAt: created,
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
+    })
+  );
+  // Reject uploadedBytes > totalBytes
+  await assertFails(
+    upRef.update({ uploadedBytes: 10001, status: "UPLOADING", updatedAt: serverTs() })
+  );
+  await assertSucceeds(
+    upRef.update({ uploadedBytes: 5000, status: "UPLOADING", updatedAt: serverTs() })
+  );
+  // Reject COMPLETED before uploadedBytes == totalBytes
+  await assertFails(
+    upRef.update({ uploadedBytes: 5000, status: "COMPLETED", updatedAt: serverTs() })
+  );
+  await assertSucceeds(
+    upRef.update({ uploadedBytes: 10000, status: "COMPLETED", updatedAt: serverTs() })
+  );
+  // Reject transitioning out of COMPLETED
+  await assertFails(
+    upRef.update({ status: "QUEUED", updatedAt: serverTs() })
+  );
+  // Reject transitioning out of CANCELLED
+  const upCancelRef = aliceDb.collection("users").doc(ALICE_UID).collection("uploadSessions").doc("up_456");
+  await assertSucceeds(
+    upCancelRef.set({
+      userId: ALICE_UID,
+      fileName: "draft.pdf",
+      mimeType: "application/pdf",
+      totalBytes: 2048,
+      uploadedBytes: 0,
+      status: "QUEUED",
+      retryCount: 0,
+      dedupeKey: "upl_def",
+      createdAt: serverTs(),
+      updatedAt: serverTs(),
     })
   );
   await assertSucceeds(
-    upRef.update({ uploadedBytes: 5000, status: "UPLOADING", updatedAt: pastDate(500) })
+    upCancelRef.update({ status: "CANCELLED", updatedAt: serverTs() })
+  );
+  await assertFails(
+    upCancelRef.update({ status: "QUEUED", updatedAt: serverTs() })
   );
   // Owner query matching Kotlin repository orderBy
   await assertSucceeds(
@@ -282,7 +432,7 @@ test("Folders, Files, UploadSessions & Append-Only AuditLogs enforce parity and 
       .get()
   );
 
-  // AuditLog is append-only (update denied)
+  // AuditLog is append-only (update denied, owner delete allowed for Clear Logs)
   const logRef = aliceDb.collection("users").doc(ALICE_UID).collection("auditLogs").doc("log_1");
   await assertSucceeds(
     logRef.set({
@@ -291,7 +441,7 @@ test("Folders, Files, UploadSessions & Append-Only AuditLogs enforce parity and 
       severity: "INFO",
       message: "Connected Drive account.",
       accountId: "acc_1",
-      createdAt: created,
+      createdAt: serverTs(),
     })
   );
   await assertFails(logRef.update({ message: "Tampered log" }));
@@ -301,4 +451,5 @@ test("Folders, Files, UploadSessions & Append-Only AuditLogs enforce parity and 
       .limit(150)
       .get()
   );
+  await assertSucceeds(logRef.delete());
 });

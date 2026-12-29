@@ -63,7 +63,7 @@ fun UploadManagerSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Upload Manager", style = MaterialTheme.typography.titleLarge)
+                Text("Uploads", style = MaterialTheme.typography.titleLarge)
                 Text(
                     "${uploads.count { !it.uploadStatus.isTerminal }} active",
                     style = MaterialTheme.typography.labelMedium,
@@ -74,8 +74,8 @@ fun UploadManagerSheet(
             if (uploads.isEmpty()) {
                 EmptyStateCard(
                     icon = Icons.Outlined.CloudUpload,
-                    title = "No uploads yet",
-                    description = "Uploads use real resumable Google Drive API v3 sessions with live progress and retry support."
+                    title = "No uploads",
+                    description = "Resumable Drive uploads appear here."
                 )
             } else {
                 LazyColumn(
@@ -103,7 +103,7 @@ fun UploadManagerSheet(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            "${session.targetAccountEmail ?: "Routing..."} · ${formatBytes(session.uploadedBytes)} / ${formatBytes(session.totalBytes)}",
+                                            "${session.targetAccountEmail ?: "Pending"} · ${formatBytes(session.uploadedBytes)} / ${formatBytes(session.totalBytes)}",
                                             style = MaterialTheme.typography.bodySmall,
                                             fontFamily = JetBrainsMono,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -113,7 +113,7 @@ fun UploadManagerSheet(
                                     }
                                     Spacer(Modifier.width(4.dp))
                                     when (status) {
-                                        UploadStatus.UPLOADING, UploadStatus.QUEUED -> {
+                                        UploadStatus.UPLOADING, UploadStatus.QUEUED, UploadStatus.ROUTING -> {
                                             IconButton(onClick = { onPause(session.id) }) {
                                                 Icon(Icons.Outlined.Pause, contentDescription = "Pause upload")
                                             }

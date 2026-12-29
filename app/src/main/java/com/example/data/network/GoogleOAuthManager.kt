@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Base64
+import androidx.core.net.toUri
 import com.example.BuildConfig
 import com.example.data.model.OAuthTokens
 import com.example.data.security.CredentialVault
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
@@ -15,8 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Manages independent OAuth 2.0 Authorization Code + PKCE (S256) connections for up to 9
- * Google Drive accounts. Completely isolated from Firebase Authentication so users can sign
- * into Nine Lives with one identity and connect up to nine different Google Drive accounts.
+ * Google Drive accounts. Completely isolated from app authentication.
  */
 class GoogleOAuthManager(
     private val vault: CredentialVault,
@@ -30,12 +31,13 @@ class GoogleOAuthManager(
     val isConfigured: Boolean
         get() = clientId.isNotBlank() && !clientId.startsWith("MY_")
 
-    fun buildAuthorizationIntent(reconnectAccountId: String? = null): Result<Intent> {
+    fun buildAuthorizationIntent(
+        reconnectAccountId: String? = null,
+        userId: String = ""
+    ): Result<Intent> {
         if (!isConfigured) {
             return Result.failure(
-                IllegalStateException(
-                    "Google Drive OAuth Client ID is not configured. Set GOOGLE_DRIVE_OAUTH_CLIENT_ID in the AI Studio Secrets panel."
-                )
+                IllegalStateException("GOOGLE_DRIVE_OAUTH_CLIENT_ID not configured.")
             )
         }
         val state = randomUrlSafeString(24)
@@ -45,10 +47,11 @@ class GoogleOAuthManager(
         vault.savePendingOAuthState(
             state = state,
             codeVerifier = codeVerifier,
-            reconnectAccountId = reconnectAccountId
+            reconnectAccountId = reconnectAccountId,
+            userId = userId
         )
 
-        val uri = Uri.parse(AUTH_ENDPOINT).buildUpon()
+        val uri = AUTH_ENDPOINT.toUri().buildUpon()
             .appendQueryParameter("client_id", clientId)
             .appendQueryParameter("redirect_uri", REDIRECT_URI)
             .appendQueryParameter("response_type", "code")
@@ -62,6 +65,7 @@ class GoogleOAuthManager(
             .build()
 
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return Result.success(intent)
@@ -72,61 +76,69 @@ class GoogleOAuthManager(
         if (!error.isNullOrBlank()) {
             vault.consumePendingOAuthState()
             val desc = uri.getQueryParameter("error_description") ?: error
-            return Result.failure(IllegalStateException("Google authorization denied: $desc"))
+            return Result.failure(IllegalStateException("Authorization denied: $desc"))
         }
 
         val code = uri.getQueryParameter("code")
         val returnedState = uri.getQueryParameter("state")
         if (code.isNullOrBlank() || returnedState.isNullOrBlank()) {
-            return Result.failure(IllegalArgumentException("Missing authorization code or state parameter."))
+            return Result.failure(IllegalArgumentException("Missing OAuth code or state."))
         }
 
         val pending = vault.consumePendingOAuthState()
-            ?: return Result.failure(IllegalStateException("OAuth session expired or missing. Please try connecting again."))
+            ?: return Result.failure(IllegalStateException("OAuth session expired. Try again."))
 
         if (pending.state != returnedState) {
-            return Result.failure(SecurityException("OAuth state verification failed. Request aborted for security."))
+            return Result.failure(SecurityException("OAuth state mismatch. Aborted."))
         }
 
         if (!isConfigured) {
-            return Result.failure(IllegalStateException("GOOGLE_DRIVE_OAUTH_CLIENT_ID is not configured."))
+            return Result.failure(IllegalStateException("GOOGLE_DRIVE_OAUTH_CLIENT_ID not configured."))
         }
 
-        val tokenResp = oAuthApi.exchangeAuthorizationCode(
-            clientId = clientId,
-            code = code,
-            codeVerifier = pending.codeVerifier,
-            redirectUri = REDIRECT_URI
-        )
-
-        val body = tokenResp.body()
-        if (!tokenResp.isSuccessful || body?.access_token.isNullOrBlank()) {
-            val message = body?.error_description ?: body?.error ?: "HTTP ${tokenResp.code()}"
-            return Result.failure(IllegalStateException("Failed to exchange OAuth code: $message"))
-        }
-
-        val tokens = OAuthTokens(
-            accessToken = body.access_token,
-            refreshToken = body.refresh_token,
-            expiresAtEpochMs = System.currentTimeMillis() + (body.expires_in.coerceAtLeast(60L) * 1000L),
-            scope = body.scope
-        )
-
-        val userInfoResp = oAuthApi.getUserInfo("Bearer ${tokens.accessToken}")
-        val userInfo = userInfoResp.body()
-        val email = userInfo?.email?.takeIf { it.isNotBlank() }
-            ?: return Result.failure(IllegalStateException("Could not read Google account email (HTTP ${userInfoResp.code()})."))
-
-        return Result.success(
-            ConnectedOAuthResult(
-                googleAccountKey = userInfo.id ?: email,
-                email = email,
-                displayName = userInfo.name?.takeIf { it.isNotBlank() } ?: email.substringBefore("@"),
-                avatarUrl = userInfo.picture,
-                tokens = tokens,
-                reconnectAccountId = pending.reconnectAccountId
+        return try {
+            val tokenResp = oAuthApi.exchangeAuthorizationCode(
+                clientId = clientId,
+                code = code,
+                codeVerifier = pending.codeVerifier,
+                redirectUri = REDIRECT_URI
             )
-        )
+
+            val body = tokenResp.body()
+            if (!tokenResp.isSuccessful || body?.access_token.isNullOrBlank()) {
+                val (errCode, errDesc) = parseOAuthError(tokenResp.errorBody()?.string())
+                val message = body?.error_description ?: errDesc ?: body?.error ?: errCode ?: "HTTP ${tokenResp.code()}"
+                return Result.failure(IllegalStateException("OAuth exchange failed: $message"))
+            }
+
+            val tokens = OAuthTokens(
+                accessToken = body.access_token,
+                refreshToken = body.refresh_token,
+                expiresAtEpochMs = System.currentTimeMillis() + (body.expires_in.coerceAtLeast(60L) * 1000L),
+                scope = body.scope
+            )
+
+            val userInfoResp = oAuthApi.getUserInfo("Bearer ${tokens.accessToken}")
+            val userInfo = userInfoResp.body()
+            val email = userInfo?.email?.takeIf { it.isNotBlank() }
+                ?: return Result.failure(IllegalStateException("Could not read Google email (HTTP ${userInfoResp.code()})."))
+
+            Result.success(
+                ConnectedOAuthResult(
+                    googleAccountKey = userInfo.id ?: email,
+                    email = email,
+                    displayName = userInfo.name?.takeIf { it.isNotBlank() } ?: email.substringBefore("@"),
+                    avatarUrl = userInfo.picture,
+                    tokens = tokens,
+                    reconnectAccountId = pending.reconnectAccountId,
+                    userId = pending.userId
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Network error during OAuth.", e))
+        }
     }
 
     /**
@@ -137,46 +149,54 @@ class GoogleOAuthManager(
         val mutex = refreshMutexes.getOrPut(accountId) { Mutex() }
         return mutex.withLock {
             val stored = vault.getTokens(accountId)
-                ?: return@withLock Result.failure(ReauthRequiredException("No stored credentials for account."))
+                ?: return@withLock Result.failure(ReauthRequiredException("No local credentials. Reconnect Drive."))
 
             if (!stored.isExpiredOrExpiringSoon()) {
                 return@withLock Result.success(stored.accessToken)
             }
 
             val refreshToken = stored.refreshToken
-                ?: return@withLock Result.failure(ReauthRequiredException("Access token expired and no refresh token is available. Reconnect account."))
+                ?: return@withLock Result.failure(ReauthRequiredException("Session expired. Reconnect Drive."))
 
             if (!isConfigured) {
-                return@withLock Result.failure(IllegalStateException("GOOGLE_DRIVE_OAUTH_CLIENT_ID is not configured."))
+                return@withLock Result.failure(IllegalStateException("GOOGLE_DRIVE_OAUTH_CLIENT_ID not configured."))
             }
 
-            val resp = oAuthApi.refreshAccessToken(
-                clientId = clientId,
-                refreshToken = refreshToken
-            )
-            val body = resp.body()
-            if (!resp.isSuccessful || body?.access_token.isNullOrBlank()) {
-                val errCode = body?.error ?: ""
-                if (resp.code() == 400 || resp.code() == 401 || errCode == "invalid_grant") {
-                    vault.removeTokens(accountId)
+            try {
+                val resp = oAuthApi.refreshAccessToken(
+                    clientId = clientId,
+                    refreshToken = refreshToken
+                )
+                val body = resp.body()
+                if (!resp.isSuccessful || body?.access_token.isNullOrBlank()) {
+                    val (parsedCode, parsedDesc) = parseOAuthError(resp.errorBody()?.string())
+                    val errCode = body?.error ?: parsedCode.orEmpty()
+                    val errDesc = body?.error_description ?: parsedDesc
+                    if (resp.code() == 401 || errCode == "invalid_grant") {
+                        vault.removeTokens(accountId)
+                        return@withLock Result.failure(
+                            ReauthRequiredException("Drive access revoked. Reconnect this account.")
+                        )
+                    }
                     return@withLock Result.failure(
-                        ReauthRequiredException("Google Drive permission expired or was revoked. Reconnect this account.")
+                        IllegalStateException("Token refresh failed: ${errDesc ?: errCode.ifBlank { "HTTP ${resp.code()}" }}")
                     )
                 }
-                return@withLock Result.failure(
-                    IllegalStateException("Token renewal failed: ${body?.error_description ?: "HTTP ${resp.code()}"}")
-                )
-            }
 
-            val refreshed = OAuthTokens(
-                accessToken = body.access_token,
-                // Google rarely returns a new refresh_token on refresh; preserve existing one.
-                refreshToken = body.refresh_token ?: refreshToken,
-                expiresAtEpochMs = System.currentTimeMillis() + (body.expires_in.coerceAtLeast(60L) * 1000L),
-                scope = body.scope ?: stored.scope
-            )
-            vault.saveTokens(accountId, refreshed)
-            Result.success(refreshed.accessToken)
+                val refreshed = OAuthTokens(
+                    accessToken = body.access_token,
+                    // Google rarely returns a new refresh_token on refresh; preserve existing one.
+                    refreshToken = body.refresh_token ?: refreshToken,
+                    expiresAtEpochMs = System.currentTimeMillis() + (body.expires_in.coerceAtLeast(60L) * 1000L),
+                    scope = body.scope ?: stored.scope
+                )
+                vault.saveTokens(accountId, refreshed)
+                Result.success(refreshed.accessToken)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(IllegalStateException(e.localizedMessage ?: "Network error refreshing token.", e))
+            }
         }
     }
 
@@ -215,7 +235,8 @@ class GoogleOAuthManager(
         val displayName: String,
         val avatarUrl: String?,
         val tokens: OAuthTokens,
-        val reconnectAccountId: String?
+        val reconnectAccountId: String?,
+        val userId: String = ""
     )
 
     class ReauthRequiredException(message: String) : Exception(message)
@@ -226,5 +247,19 @@ class GoogleOAuthManager(
         const val REDIRECT_URI = "$REDIRECT_SCHEME:$REDIRECT_PATH"
         private const val AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
         private const val SCOPES = "openid email profile https://www.googleapis.com/auth/drive"
+
+        internal fun parseOAuthError(errorBody: String?): Pair<String?, String?> {
+            if (errorBody.isNullOrBlank()) return null to null
+            return try {
+                val adapter = com.squareup.moshi.Moshi.Builder().build()
+                    .adapter(OAuthTokenResponse::class.java)
+                val parsed = adapter.fromJson(errorBody)
+                val code = parsed?.error?.takeIf { it.isNotBlank() }
+                val desc = parsed?.error_description?.takeIf { it.isNotBlank() }
+                code to desc
+            } catch (_: Exception) {
+                null to null
+            }
+        }
     }
 }

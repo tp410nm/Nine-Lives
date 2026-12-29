@@ -20,12 +20,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,13 +54,17 @@ import com.example.ui.components.UnifiedLogo
 
 @Composable
 fun AuthScreen(
-    onAuthSuccess: () -> Unit
+    onGoogleAuthSuccess: () -> Unit,
+    onGuestAuthSuccess: (isLocalFallback: Boolean) -> Unit,
+    onUserActionStarted: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
-    var isLoading by remember { mutableStateOf(false) }
+    var isGoogleLoading by remember { mutableStateOf(false) }
+    var isGuestLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    val isBusy = isGoogleLoading || isGuestLoading
 
     val previewPainter = if (LocalInspectionMode.current) {
         painterResource(R.drawable.img_nine_lives_hero)
@@ -88,7 +94,7 @@ fun AuthScreen(
 
                 AsyncImage(
                     model = R.drawable.img_nine_lives_hero,
-                    contentDescription = "Nine Google Drive accounts unified into one vault",
+                    contentDescription = "Nine Drives unified",
                     placeholder = previewPainter,
                     error = previewPainter,
                     contentScale = ContentScale.Crop,
@@ -98,20 +104,14 @@ fun AuthScreen(
                         .clip(RoundedCornerShape(16.dp))
                 )
 
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(20.dp))
                 Text(
-                    text = "One vault for up to nine Google Drives",
+                    text = "9 Drives. 1 Vault.",
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onBackground
                 )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "Sign in to your Nine Lives workspace. Connecting individual Google Drive accounts happens separately after sign-in.",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
 
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(16.dp))
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surface,
@@ -119,29 +119,29 @@ fun AuthScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         AuthFeatureRow(
                             icon = Icons.Outlined.Lock,
-                            title = "AES-256-GCM Keystore Vault",
-                            subtitle = "Drive OAuth tokens stay encrypted locally on device"
+                            title = "Encrypted Vault",
+                            subtitle = "On-device AES-256"
                         )
                         AuthFeatureRow(
                             icon = Icons.Outlined.CloudSync,
-                            title = "Incremental Drive Changes Sync",
-                            subtitle = "Preserves file IDs, nested folders & metadata safely"
+                            title = "Live Sync",
+                            subtitle = "Delta Drive updates"
                         )
                         AuthFeatureRow(
                             icon = Icons.Outlined.Route,
-                            title = "Quota-Verified Routing & Resume",
-                            subtitle = "Real resumable uploads with verified free space checks"
+                            title = "Smart Routing",
+                            subtitle = "Quota-checked uploads"
                         )
                     }
                 }
 
                 if (!errorMessage.isNullOrBlank()) {
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
                         shape = RoundedCornerShape(10.dp),
@@ -156,29 +156,30 @@ fun AuthScreen(
                     }
                 }
 
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(20.dp))
                 Button(
                     onClick = {
+                        onUserActionStarted()
                         errorMessage = null
-                        isLoading = true
+                        isGoogleLoading = true
                         onGoogleSignInClicked(
                             context = context,
                             credentialManager = credentialManager,
                             onAuthSuccess = {
-                                isLoading = false
-                                onAuthSuccess()
+                                isGoogleLoading = false
+                                onGoogleAuthSuccess()
                             },
                             onAuthError = { msg ->
-                                isLoading = false
+                                isGoogleLoading = false
                                 errorMessage = msg
                             },
                             scope = scope,
                             onAuthCancelled = {
-                                isLoading = false
+                                isGoogleLoading = false
                             }
                         )
                     },
-                    enabled = !isLoading,
+                    enabled = !isBusy,
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
@@ -186,24 +187,68 @@ fun AuthScreen(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
+                        .height(50.dp)
                         .testTag("google_sign_in_button")
                 ) {
-                    if (isLoading) {
+                    if (isGoogleLoading) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(22.dp),
+                            modifier = Modifier.size(20.dp),
                             color = MaterialTheme.colorScheme.onPrimary,
                             strokeWidth = 2.dp
                         )
                         Spacer(Modifier.width(10.dp))
                         Text("Signing in...", style = MaterialTheme.typography.labelLarge)
                     } else {
-                        Text("Sign in with Google", style = MaterialTheme.typography.labelLarge)
+                        Text("Continue with Google", style = MaterialTheme.typography.labelLarge)
                     }
                 }
+
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        onUserActionStarted()
+                        errorMessage = null
+                        isGuestLoading = true
+                        signInAsGuest(
+                            scope = scope,
+                            onFirebaseAnonymousSuccess = {
+                                isGuestLoading = false
+                                onGuestAuthSuccess(false)
+                            },
+                            onLocalGuestFallback = {
+                                isGuestLoading = false
+                                onGuestAuthSuccess(true)
+                            }
+                        )
+                    },
+                    enabled = !isBusy,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("guest_sign_in_button")
+                ) {
+                    if (isGuestLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text("Starting...", style = MaterialTheme.typography.labelLarge)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.PersonOutline,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Continue as Guest", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Authentication is isolated from your connected Drive accounts.",
+                    text = "Connect Google anytime",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -222,13 +267,13 @@ private fun AuthFeatureRow(
         Surface(
             color = MaterialTheme.colorScheme.primaryContainer,
             shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.size(38.dp)
+            modifier = Modifier.size(36.dp)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(9.dp)
+                modifier = Modifier.padding(8.dp)
             )
         }
         Spacer(Modifier.width(12.dp))

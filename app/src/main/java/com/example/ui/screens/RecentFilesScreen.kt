@@ -38,8 +38,8 @@ fun RecentFilesScreen(
         Box(modifier = modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
             EmptyStateCard(
                 icon = Icons.Outlined.History,
-                title = "No recent files yet",
-                description = "Synchronize a Google Drive account or upload files to see recent activity across all nine drives."
+                title = "No recent files",
+                description = "Sync or upload to start."
             )
         }
         return

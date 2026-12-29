@@ -157,7 +157,7 @@ fun FileExplorerScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
-                placeholder = { Text("Search across all drives") },
+                placeholder = { Text("Search drives") },
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -197,7 +197,7 @@ fun FileExplorerScreen(
             IconButton(onClick = onToggleGridView) {
                 Icon(
                     if (isGridView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
-                    contentDescription = if (isGridView) "Switch to list view" else "Switch to grid view"
+                    contentDescription = if (isGridView) "List view" else "Grid view"
                 )
             }
         }
@@ -212,7 +212,7 @@ fun FileExplorerScreen(
         ) {
             TextButton(onClick = { onNavigateFolder(null) }) {
                 Text(
-                    "All Drives",
+                    "All",
                     fontWeight = if (currentFolderId == null) FontWeight.Bold else FontWeight.Normal
                 )
             }
@@ -242,14 +242,14 @@ fun FileExplorerScreen(
                     onClick = { showAccountMenu = true },
                     label = {
                         Text(
-                            accountsById[selectedAccountFilterId]?.displayName ?: "All Accounts",
+                            accountsById[selectedAccountFilterId]?.displayName ?: "All Drives",
                             maxLines = 1
                         )
                     }
                 )
                 DropdownMenu(expanded = showAccountMenu, onDismissRequest = { showAccountMenu = false }) {
                     DropdownMenuItem(
-                        text = { Text("All Accounts") },
+                        text = { Text("All Drives") },
                         onClick = { onAccountFilterSelect(null); showAccountMenu = false }
                     )
                     accounts.forEach { acct ->
@@ -273,11 +273,11 @@ fun FileExplorerScreen(
             Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
                 EmptyStateCard(
                     icon = Icons.Outlined.Folder,
-                    title = if (isSearching) "No matching items" else "This folder is empty",
+                    title = if (isSearching) "No matches" else "Empty folder",
                     description = if (isSearching) {
-                        "Try adjusting your search query, category filter, or selected Drive account."
+                        "Adjust search or filters."
                     } else {
-                        "Upload files, create a folder, or run Sync from the Accounts tab to populate your unified filesystem."
+                        "Upload, create folder, or sync."
                     }
                 )
             }

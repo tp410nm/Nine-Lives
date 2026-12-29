@@ -148,19 +148,44 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             val docRef = userDoc(uid)
             path = docRef.path
             val existing = docRef.get().await()
+            val email = user.email?.takeIf { it.isNotBlank() }
+                ?: if (user.isAnonymous) "guest-$uid@local.invalid" else "user-$uid@local.invalid"
+            val displayName = user.displayName?.takeIf { it.isNotBlank() }
+                ?: if (user.isAnonymous) "Guest" else email.substringBefore("@")
             if (!existing.exists()) {
-                val email = user.email?.takeIf { it.isNotBlank() } ?: "user-$uid@local.invalid"
-                val displayName = user.displayName?.takeIf { it.isNotBlank() } ?: email.substringBefore("@")
                 val payload = mapOf<String, Any?>(
                     "userId" to uid,
                     "email" to email.take(320),
                     "displayName" to displayName.take(120),
-                    "avatarUrl" to user.photoUrl?.toString()?.take(1024),
+                    "avatarUrl" to sanitizeHttpsUrl(user.photoUrl?.toString()),
                     "routingStrategy" to RoutingStrategy.AUTOMATIC.name,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 docRef.set(payload).await()
+            } else if (!user.isAnonymous) {
+                // Sync profile after Guest links/upgrades to a Google account
+                val existingEmail = existing.getString("email").orEmpty()
+                val existingName = existing.getString("displayName").orEmpty()
+                if (existingEmail.endsWith("@local.invalid")) {
+                    // Ensure newly linked Google email/email_verified claims are present on the ID token
+                    runCatching { user.getIdToken(true).await() }
+                }
+                val photoUrl = sanitizeHttpsUrl(user.photoUrl?.toString())
+                val updates = mutableMapOf<String, Any>()
+                if (existingEmail.endsWith("@local.invalid") && !email.endsWith("@local.invalid")) {
+                    updates["email"] = email.take(320)
+                }
+                if ((existingName.isBlank() || existingName == "Guest") && displayName.isNotBlank()) {
+                    updates["displayName"] = displayName.take(120)
+                }
+                if (photoUrl != null && existing.getString("avatarUrl") != photoUrl) {
+                    updates["avatarUrl"] = photoUrl
+                }
+                if (updates.isNotEmpty()) {
+                    updates["updatedAt"] = FieldValue.serverTimestamp()
+                    docRef.update(updates).await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -183,7 +208,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
-            logAudit("ROUTING_STRATEGY_UPDATED", AuditSeverity.INFO, "Upload routing strategy set to ${strategy.label}.")
+            logAudit("ROUTING_STRATEGY_UPDATED", AuditSeverity.INFO, "Routing set to ${strategy.label}.")
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -199,6 +224,9 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             val uid = requireUserId()
             path = accountsCol(uid).path
             val snapshot = accountsCol(uid).get().await()
+            if (accountId != null && snapshot.documents.none { it.id == accountId }) {
+                return Result.failure(IllegalArgumentException("Account not found."))
+            }
             val batch = db.batch()
             for (doc in snapshot.documents) {
                 val shouldBePrimary = accountId != null && doc.id == accountId
@@ -234,7 +262,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             logAudit(
                 action = "PRIMARY_ACCOUNT_CHANGED",
                 severity = AuditSeverity.INFO,
-                message = if (accountId != null) "Primary storage account updated." else "Primary storage account cleared.",
+                message = if (accountId != null) "Primary Drive updated." else "Primary Drive cleared.",
                 accountId = accountId
             )
             Result.success(Unit)
@@ -267,15 +295,19 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                 val allAccounts = accountsCol(uid).get().await()
                 if (allAccounts.size() >= MAX_CONNECTED_ACCOUNTS) {
                     return Result.failure(
-                        IllegalStateException("Nine Lives supports up to $MAX_CONNECTED_ACCOUNTS connected Google Drive accounts.")
+                        IllegalStateException("Max $MAX_CONNECTED_ACCOUNTS Google Drives reached.")
                     )
                 }
-                val isFirst = makePrimaryIfFirst && allAccounts.isEmpty
+                val hasActivePrimary = allAccounts.documents.any {
+                    it.getBoolean("primaryAccount") == true &&
+                        it.getString("status") != AccountStatus.DISCONNECTED.name
+                }
+                val isFirst = makePrimaryIfFirst && !hasActivePrimary
                 val payload = mapOf<String, Any?>(
                     "userId" to uid,
                     "googleEmail" to googleEmail.take(320),
-                    "displayName" to displayName.take(120).ifBlank { googleEmail.substringBefore("@") },
-                    "avatarUrl" to avatarUrl?.take(1024),
+                    "displayName" to displayName.ifBlank { googleEmail.substringBefore("@") }.take(120),
+                    "avatarUrl" to sanitizeHttpsUrl(avatarUrl),
                     "accountColor" to accountColor.take(16),
                     "status" to AccountStatus.READY.name,
                     "quotaStatus" to QuotaStatus.UNKNOWN.name,
@@ -296,19 +328,18 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                         )
                     ).await()
                 }
-                logAudit("ACCOUNT_CONNECTED", AuditSeverity.INFO, "Connected Google Drive account $googleEmail.", accountId = accountId)
+                logAudit("ACCOUNT_CONNECTED", AuditSeverity.INFO, "Connected $googleEmail.", accountId = accountId)
             } else {
-                // Reconnect preserves existing metadata, quota history, and file links.
+                // Reconnect preserves existing metadata, quota history, googleEmail, and file links.
                 val update = mapOf<String, Any?>(
-                    "googleEmail" to googleEmail.take(320),
-                    "displayName" to displayName.take(120).ifBlank { googleEmail.substringBefore("@") },
-                    "avatarUrl" to avatarUrl?.take(1024),
+                    "displayName" to displayName.ifBlank { googleEmail.substringBefore("@") }.take(120),
+                    "avatarUrl" to sanitizeHttpsUrl(avatarUrl),
                     "status" to AccountStatus.READY.name,
                     "lastErrorMessage" to FieldValue.delete(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 docRef.update(update).await()
-                logAudit("ACCOUNT_RECONNECTED", AuditSeverity.INFO, "Reconnected Google Drive account $googleEmail.", accountId = accountId)
+                logAudit("ACCOUNT_RECONNECTED", AuditSeverity.INFO, "Reconnected $googleEmail.", accountId = accountId)
             }
             Result.success(accountId)
         } catch (e: CancellationException) {
@@ -417,7 +448,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             logAudit(
                 action = "ACCOUNT_DISCONNECTED",
                 severity = AuditSeverity.WARNING,
-                message = "Disconnected $email. Synced file metadata was preserved.",
+                message = "Disconnected $email.",
                 accountId = accountId
             )
             Result.success(Unit)
@@ -437,28 +468,26 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
         return try {
             val uid = requireUserId()
             path = foldersCol(uid).path
-            folders.chunked(200).forEach { chunk ->
-                val refs = chunk.map { f ->
-                    val id = f.id.ifBlank { deterministicDocId("fld", f.storageAccountId, f.providerFolderId) }
-                    id to foldersCol(uid).document(id)
-                }
-                val existingIds = mutableSetOf<String>()
-                // Fetch existing docs so updates preserve `createdAt` and satisfy immutable rules.
-                for ((id, ref) in refs) {
-                    if (ref.get().await().exists()) existingIds.add(id)
-                }
+            // Fetch existing IDs once instead of N sequential reads per batch
+            val existingIds = foldersCol(uid).get().await().documents.mapTo(HashSet()) { it.id }
+            val uniqueFolders = folders.associateBy {
+                it.id.ifBlank { deterministicDocId("fld", it.storageAccountId, it.providerFolderId) }
+            }.values.toList()
+            uniqueFolders.chunked(200).forEach { chunk ->
                 val batch = db.batch()
-                for ((index, folder) in chunk.withIndex()) {
-                    val (docId, docRef) = refs[index]
+                for (folder in chunk) {
+                    val docId = folder.id.ifBlank { deterministicDocId("fld", folder.storageAccountId, folder.providerFolderId) }
+                    val docRef = foldersCol(uid).document(docId)
+                    val safeFolderPath = sanitizeVirtualPath(folder.virtualPath)
                     if (docId in existingIds) {
                         val update = mutableMapOf<String, Any>(
                             "name" to folder.name.take(512).ifBlank { "Untitled Folder" },
-                            "virtualPath" to folder.virtualPath.take(2048).ifBlank { "/" },
+                            "virtualPath" to safeFolderPath,
                             "trashed" to folder.trashed,
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
-                        update["parentFolderId"] = folder.parentFolderId?.take(128) ?: FieldValue.delete()
-                        update["providerParentId"] = folder.providerParentId?.take(256) ?: FieldValue.delete()
+                        update["parentFolderId"] = folder.parentFolderId?.takeIf { it.isNotBlank() }?.take(128) ?: FieldValue.delete()
+                        update["providerParentId"] = folder.providerParentId?.takeIf { it.isNotBlank() }?.take(256) ?: FieldValue.delete()
                         batch.update(docRef, update)
                     } else {
                         val create = mapOf<String, Any?>(
@@ -466,14 +495,15 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                             "storageAccountId" to folder.storageAccountId,
                             "providerFolderId" to folder.providerFolderId.take(256),
                             "name" to folder.name.take(512).ifBlank { "Untitled Folder" },
-                            "parentFolderId" to folder.parentFolderId?.take(128),
-                            "providerParentId" to folder.providerParentId?.take(256),
-                            "virtualPath" to folder.virtualPath.take(2048).ifBlank { "/" },
+                            "parentFolderId" to folder.parentFolderId?.takeIf { it.isNotBlank() }?.take(128),
+                            "providerParentId" to folder.providerParentId?.takeIf { it.isNotBlank() }?.take(256),
+                            "virtualPath" to safeFolderPath,
                             "trashed" to folder.trashed,
                             "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         ).filterValues { it != null }
                         batch.set(docRef, create)
+                        existingIds.add(docId)
                     }
                 }
                 batch.commit().await()
@@ -493,35 +523,38 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
         return try {
             val uid = requireUserId()
             path = filesCol(uid).path
-            files.chunked(200).forEach { chunk ->
-                val refs = chunk.map { f ->
-                    val id = f.id.ifBlank { deterministicDocId("fil", f.storageAccountId, f.providerFileId) }
-                    id to filesCol(uid).document(id)
-                }
-                val existingIds = mutableSetOf<String>()
-                for ((id, ref) in refs) {
-                    if (ref.get().await().exists()) existingIds.add(id)
-                }
+            // Fetch existing IDs once instead of N sequential reads per batch
+            val existingIds = filesCol(uid).get().await().documents.mapTo(HashSet()) { it.id }
+            val uniqueFiles = files.associateBy {
+                it.id.ifBlank { deterministicDocId("fil", it.storageAccountId, it.providerFileId) }
+            }.values.toList()
+            uniqueFiles.chunked(200).forEach { chunk ->
                 val batch = db.batch()
-                for ((index, file) in chunk.withIndex()) {
-                    val (docId, docRef) = refs[index]
+                for (file in chunk) {
+                    val docId = file.id.ifBlank { deterministicDocId("fil", file.storageAccountId, file.providerFileId) }
+                    val docRef = filesCol(uid).document(docId)
+                    val safeVirtualPath = sanitizeVirtualPath(file.virtualPath)
+                    val safeMime = sanitizeMimeType(file.mimeType)
+                    val safeWebLink = sanitizeHttpsUrl(file.webViewLink)
+                    val safeThumbLink = sanitizeHttpsUrl(file.thumbnailLink)
+                    val safeMd5 = file.md5Checksum?.trim()?.takeIf { it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' || c in 'A'..'F' } }
                     if (docId in existingIds) {
                         val update = mutableMapOf<String, Any>(
                             "name" to file.name.take(512).ifBlank { "Untitled" },
-                            "mimeType" to file.mimeType.take(255).ifBlank { "application/octet-stream" },
+                            "mimeType" to safeMime,
                             "category" to FileCategory.fromRaw(file.category).name,
                             "sizeBytes" to file.sizeBytes.coerceAtLeast(0L),
-                            "virtualPath" to file.virtualPath.take(2048).ifBlank { "/" },
+                            "virtualPath" to safeVirtualPath,
                             "trashed" to file.trashed,
-                            "driveModifiedEpochMs" to file.driveModifiedEpochMs.coerceAtLeast(0L),
+                            "driveModifiedEpochMs" to file.driveModifiedEpochMs.coerceIn(0L, MAX_EPOCH_MS),
                             "syncedAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
-                        update["folderId"] = file.folderId?.take(128) ?: FieldValue.delete()
-                        update["providerParentId"] = file.providerParentId?.take(256) ?: FieldValue.delete()
-                        update["webViewLink"] = file.webViewLink?.take(1024) ?: FieldValue.delete()
-                        update["thumbnailLink"] = file.thumbnailLink?.take(1024) ?: FieldValue.delete()
-                        update["md5Checksum"] = file.md5Checksum?.take(128) ?: FieldValue.delete()
+                        update["folderId"] = file.folderId?.takeIf { it.isNotBlank() }?.take(128) ?: FieldValue.delete()
+                        update["providerParentId"] = file.providerParentId?.takeIf { it.isNotBlank() }?.take(256) ?: FieldValue.delete()
+                        update["webViewLink"] = safeWebLink ?: FieldValue.delete()
+                        update["thumbnailLink"] = safeThumbLink ?: FieldValue.delete()
+                        update["md5Checksum"] = safeMd5 ?: FieldValue.delete()
                         if (file.trashed) update["trashedAt"] = FieldValue.serverTimestamp()
                         else update["trashedAt"] = FieldValue.delete()
                         batch.update(docRef, update)
@@ -531,23 +564,24 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                             "storageAccountId" to file.storageAccountId,
                             "providerFileId" to file.providerFileId.take(256),
                             "name" to file.name.take(512).ifBlank { "Untitled" },
-                            "mimeType" to file.mimeType.take(255).ifBlank { "application/octet-stream" },
+                            "mimeType" to safeMime,
                             "category" to FileCategory.fromRaw(file.category).name,
                             "sizeBytes" to file.sizeBytes.coerceAtLeast(0L),
-                            "folderId" to file.folderId?.take(128),
-                            "providerParentId" to file.providerParentId?.take(256),
-                            "virtualPath" to file.virtualPath.take(2048).ifBlank { "/" },
-                            "webViewLink" to file.webViewLink?.take(1024),
-                            "thumbnailLink" to file.thumbnailLink?.take(1024),
-                            "md5Checksum" to file.md5Checksum?.take(128),
+                            "folderId" to file.folderId?.takeIf { it.isNotBlank() }?.take(128),
+                            "providerParentId" to file.providerParentId?.takeIf { it.isNotBlank() }?.take(256),
+                            "virtualPath" to safeVirtualPath,
+                            "webViewLink" to safeWebLink,
+                            "thumbnailLink" to safeThumbLink,
+                            "md5Checksum" to safeMd5,
                             "trashed" to file.trashed,
-                            "driveModifiedEpochMs" to file.driveModifiedEpochMs.coerceAtLeast(0L),
+                            "driveModifiedEpochMs" to file.driveModifiedEpochMs.coerceIn(0L, MAX_EPOCH_MS),
                             "trashedAt" to if (file.trashed) FieldValue.serverTimestamp() else null,
                             "syncedAt" to FieldValue.serverTimestamp(),
                             "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         ).filterValues { it != null }
                         batch.set(docRef, create)
+                        existingIds.add(docId)
                     }
                 }
                 batch.commit().await()
@@ -593,6 +627,30 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
         }
     }
 
+    suspend fun deleteDocsBatch(folderIds: List<String>, fileIds: List<String>): Result<Unit> {
+        if (folderIds.isEmpty() && fileIds.isEmpty()) return Result.success(Unit)
+        var path = "users/unknown"
+        return try {
+            val uid = requireUserId()
+            path = userDoc(uid).path
+            val refs = buildList {
+                folderIds.distinct().forEach { add(foldersCol(uid).document(it)) }
+                fileIds.distinct().forEach { add(filesCol(uid).document(it)) }
+            }
+            refs.chunked(200).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { batch.delete(it) }
+                batch.commit().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun updateFileMetadata(
         fileId: String,
         name: String? = null,
@@ -608,16 +666,18 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             val ref = filesCol(uid).document(fileId)
             path = ref.path
             val payload = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
-            if (name != null) payload["name"] = name.take(512)
+            if (!name.isNullOrBlank()) payload["name"] = name.trim().take(512)
             if (trashed != null) {
                 payload["trashed"] = trashed
                 payload["trashedAt"] = if (trashed) FieldValue.serverTimestamp() else FieldValue.delete()
             }
             if (updateParent) {
-                payload["folderId"] = folderId?.take(128) ?: FieldValue.delete()
-                payload["providerParentId"] = providerParentId?.take(256) ?: FieldValue.delete()
+                payload["folderId"] = folderId?.takeIf { it.isNotBlank() }?.take(128) ?: FieldValue.delete()
+                payload["providerParentId"] = providerParentId?.takeIf { it.isNotBlank() }?.take(256) ?: FieldValue.delete()
             }
-            if (virtualPath != null) payload["virtualPath"] = virtualPath.take(2048)
+            if (!virtualPath.isNullOrBlank()) {
+                payload["virtualPath"] = sanitizeVirtualPath(virtualPath)
+            }
             ref.update(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -643,14 +703,54 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             val ref = foldersCol(uid).document(folderId)
             path = ref.path
             val payload = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
-            if (name != null) payload["name"] = name.take(512)
+            if (!name.isNullOrBlank()) payload["name"] = name.trim().take(512)
             if (trashed != null) payload["trashed"] = trashed
             if (updateParent) {
-                payload["parentFolderId"] = parentFolderId?.take(128) ?: FieldValue.delete()
-                payload["providerParentId"] = providerParentId?.take(256) ?: FieldValue.delete()
+                payload["parentFolderId"] = parentFolderId?.takeIf { it.isNotBlank() }?.take(128) ?: FieldValue.delete()
+                payload["providerParentId"] = providerParentId?.takeIf { it.isNotBlank() }?.take(256) ?: FieldValue.delete()
             }
-            if (virtualPath != null) payload["virtualPath"] = virtualPath.take(2048)
+            if (!virtualPath.isNullOrBlank()) {
+                payload["virtualPath"] = sanitizeVirtualPath(virtualPath)
+            }
             ref.update(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateVirtualPathsBatch(
+        folderPaths: Map<String, String>,
+        filePaths: Map<String, String>
+    ): Result<Unit> {
+        if (folderPaths.isEmpty() && filePaths.isEmpty()) return Result.success(Unit)
+        var path = "users/unknown"
+        return try {
+            val uid = requireUserId()
+            path = userDoc(uid).path
+            val ops = mutableListOf<Pair<com.google.firebase.firestore.DocumentReference, String>>()
+            folderPaths.forEach { (id, vPath) ->
+                if (vPath.isNotBlank()) ops.add(foldersCol(uid).document(id) to sanitizeVirtualPath(vPath))
+            }
+            filePaths.forEach { (id, vPath) ->
+                if (vPath.isNotBlank()) ops.add(filesCol(uid).document(id) to sanitizeVirtualPath(vPath))
+            }
+            ops.chunked(200).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { (ref, vPath) ->
+                    batch.update(
+                        ref,
+                        mapOf(
+                            "virtualPath" to vPath,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                batch.commit().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -662,46 +762,62 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
 
     // --- Upload Sessions ---
 
-    suspend fun upsertUploadSession(session: UploadSessionDoc): Result<Unit> {
+    suspend fun upsertUploadSession(
+        session: UploadSessionDoc,
+        clearError: Boolean = false
+    ): Result<Unit> {
         var path = "users/unknown/uploadSessions/${session.id}"
         return try {
             val uid = requireUserId()
             require(session.id.isNotBlank()) { "Upload session ID must not be blank" }
             val ref = uploadsCol(uid).document(session.id)
             path = ref.path
+            val safeTotal = session.totalBytes.coerceAtLeast(0L)
+            val safeUploaded = session.uploadedBytes.coerceIn(0L, safeTotal)
+            val targetStatus = UploadStatus.fromRaw(session.status)
+            val safeRetries = session.retryCount.coerceIn(0L, 50L)
+            val safeEmail = sanitizeEmail(session.targetAccountEmail)
             val exists = ref.get().await().exists()
-            if (exists) {
-                val update = mutableMapOf<String, Any>(
-                    "uploadedBytes" to session.uploadedBytes.coerceAtLeast(0L),
-                    "status" to UploadStatus.fromRaw(session.status).name,
-                    "retryCount" to session.retryCount.coerceIn(0L, 50L),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                update["targetAccountId"] = session.targetAccountId?.take(128) ?: FieldValue.delete()
-                update["targetAccountEmail"] = session.targetAccountEmail?.take(320) ?: FieldValue.delete()
-                update["targetFolderId"] = session.targetFolderId?.take(128) ?: FieldValue.delete()
-                update["providerFileId"] = session.providerFileId?.take(256) ?: FieldValue.delete()
-                update["errorMessage"] = session.errorMessage?.take(1000) ?: FieldValue.delete()
-                ref.update(update).await()
-            } else {
+            if (!exists) {
+                // Always seed as QUEUED (0 bytes, 0 retries) to satisfy Firestore rules even if
+                // an earlier offline/transient initial QUEUED create failed.
                 val create = mapOf<String, Any?>(
                     "userId" to uid,
                     "fileName" to session.fileName.take(512).ifBlank { "upload" },
-                    "mimeType" to session.mimeType.take(255).ifBlank { "application/octet-stream" },
-                    "totalBytes" to session.totalBytes.coerceAtLeast(0L),
-                    "uploadedBytes" to session.uploadedBytes.coerceAtLeast(0L),
-                    "targetAccountId" to session.targetAccountId?.take(128),
-                    "targetAccountEmail" to session.targetAccountEmail?.take(320),
-                    "targetFolderId" to session.targetFolderId?.take(128),
-                    "providerFileId" to session.providerFileId?.take(256),
-                    "status" to UploadStatus.fromRaw(session.status).name,
-                    "retryCount" to session.retryCount.coerceIn(0L, 50L),
+                    "mimeType" to sanitizeMimeType(session.mimeType),
+                    "totalBytes" to safeTotal,
+                    "uploadedBytes" to 0L,
+                    "targetAccountId" to session.targetAccountId?.takeIf { it.isNotBlank() }?.take(128),
+                    "targetAccountEmail" to safeEmail,
+                    "targetFolderId" to session.targetFolderId?.takeIf { it.isNotBlank() }?.take(128),
+                    "providerFileId" to session.providerFileId?.takeIf { it.isNotBlank() }?.take(256),
+                    "status" to UploadStatus.QUEUED.name,
+                    "retryCount" to 0L,
                     "dedupeKey" to session.dedupeKey.take(256).ifBlank { session.id },
-                    "errorMessage" to session.errorMessage?.take(1000),
+                    "errorMessage" to session.errorMessage?.takeIf { it.isNotBlank() }?.take(1000),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 ref.set(create).await()
+            }
+            if (exists || targetStatus != UploadStatus.QUEUED || safeUploaded > 0L || safeRetries > 0L) {
+                val update = mutableMapOf<String, Any>(
+                    "uploadedBytes" to safeUploaded,
+                    "status" to targetStatus.name,
+                    "retryCount" to safeRetries,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                // Only write non-null reference fields so partial pause/cancel/progress updates never erase metadata
+                if (!session.targetAccountId.isNullOrBlank()) update["targetAccountId"] = session.targetAccountId.take(128)
+                if (safeEmail != null) update["targetAccountEmail"] = safeEmail
+                if (!session.targetFolderId.isNullOrBlank()) update["targetFolderId"] = session.targetFolderId.take(128)
+                if (!session.providerFileId.isNullOrBlank()) update["providerFileId"] = session.providerFileId.take(256)
+                if (!session.errorMessage.isNullOrBlank()) {
+                    update["errorMessage"] = session.errorMessage.take(1000)
+                } else if (clearError) {
+                    update["errorMessage"] = FieldValue.delete()
+                }
+                ref.update(update).await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -729,8 +845,8 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                 "action" to action.take(100),
                 "severity" to severity.name,
                 "message" to message.take(1000),
-                "accountId" to accountId?.take(128),
-                "fileId" to fileId?.take(128),
+                "accountId" to accountId?.takeIf { it.isNotBlank() }?.take(128),
+                "fileId" to fileId?.takeIf { it.isNotBlank() }?.take(128),
                 "createdAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null }
             col.document().set(payload).await()
@@ -746,16 +862,59 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
         return try {
             val uid = requireUserId()
             path = auditCol(uid).path
-            val snap = auditCol(uid).limit(200).get().await()
-            val batch = db.batch()
-            snap.documents.forEach { batch.delete(it.reference) }
-            batch.commit().await()
+            var rounds = 0
+            while (rounds < 20) {
+                val snap = auditCol(uid).limit(200).get().await()
+                if (snap.isEmpty) break
+                val batch = db.batch()
+                snap.documents.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+                if (snap.size() < 200) break
+                rounds++
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
             Result.failure(e)
+        }
+    }
+
+    companion object {
+        private const val MAX_EPOCH_MS = 4_102_444_800_000L
+        private val EMAIL_REGEX = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
+        private val HTTPS_URL_REGEX = Regex("^https://[^\\s/]+(/.*)?$")
+        private val MIME_TYPE_REGEX = Regex("^[a-zA-Z0-9.+\\-_]+/[a-zA-Z0-9.+\\-_]+(;.*)?$")
+
+        internal fun sanitizeEmail(raw: String?): String? {
+            val trimmed = raw?.trim() ?: return null
+            if (trimmed.length !in 3..320) return null
+            return trimmed.takeIf { EMAIL_REGEX.matches(it) }
+        }
+
+        internal fun sanitizeHttpsUrl(raw: String?): String? {
+            val trimmed = raw?.trim() ?: return null
+            if (trimmed.length !in 9..1024) return null
+            return trimmed.takeIf { HTTPS_URL_REGEX.matches(it) }
+        }
+
+        internal fun sanitizeVirtualPath(raw: String): String {
+            val normalized = raw.replace('\r', ' ').replace('\n', ' ').trim()
+            val segments = normalized.split('/')
+                .filter { it.isNotEmpty() }
+                .map { if (it == "." || it == "..") "untitled" else it }
+            val joined = if (segments.isEmpty()) "/" else "/" + segments.joinToString("/")
+            return joined.take(2048)
+        }
+
+        internal fun sanitizeMimeType(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed.length in 3..255 && MIME_TYPE_REGEX.matches(trimmed)) {
+                trimmed
+            } else {
+                "application/octet-stream"
+            }
         }
     }
 }

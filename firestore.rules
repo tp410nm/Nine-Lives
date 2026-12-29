@@ -1,4 +1,133 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Database: Named Firestore database configured in firebase.json
+// All data is strictly tenant-isolated under /users/{userId}.
+// No OAuth access/refresh tokens or secrets are ever stored in Firestore.
+//
+// Collection: /users/{userId}
+// Document ID: Firebase Auth UID (^[a-zA-Z0-9_-]{1,128}$; enforced uniformly by isOwner(userId))
+// Access: Owner get/create/update/delete only; list denied (contains PII email).
+// Fields:
+//   - userId: string (required, immutable, == userId, valid ID)
+//   - email: string (required, 3..320, email format; bound to request.auth.token.email
+//       whenever email_verified == true and email is present (checked first so linked
+//       anonymous-to-Google accounts work even if sign_in_provider stays 'anonymous');
+//       otherwise, only when the auth token omits email, bound to
+//       guest-<uid>@local.invalid for anonymous users or user-<uid>@local.invalid
+//       otherwise; fails closed when email is present but unverified; mutable on
+//       update only to transition to a value satisfying the same auth binding)
+//   - displayName: string (required, 1..120)
+//   - avatarUrl: string (optional, 9..1024, https:// URL)
+//   - primaryAccountId: string (optional, valid ID; must exist in storageAccounts after
+//       create, or after update when added/changed; FieldValue.delete() allowed)
+//   - routingStrategy: string (required, enum: AUTOMATIC|LEAST_USED|MOST_FREE_SPACE|MANUAL)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time on create/update, >= existing on update)
+//
+// Collection: /users/{userId}/storageAccounts/{accountId}
+// Document ID: Deterministic ID acc_<hex> (^[a-zA-Z0-9_-]{1,128}$)
+// Note: The 9-account cap (MAX_CONNECTED_ACCOUNTS) is client-enforced (Firestore rules
+//   cannot count documents in a subcollection).
+// Fields:
+//   - userId: string (required, immutable, == userId)
+//   - googleEmail: string (required, immutable, 3..320, email format; NOT bound to
+//       request.auth.token.email because users connect multiple distinct Drive accounts)
+//   - displayName: string (required, 1..120)
+//   - avatarUrl: string (optional, 9..1024, https:// URL)
+//   - accountColor: string (required, ^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$)
+//   - status: string (required, enum: READY|NEEDS_REAUTH|DISCONNECTED|RATE_LIMITED|ERROR)
+//   - quotaStatus: string (required, enum: VERIFIED|UNKNOWN|UNAVAILABLE|FULL)
+//   - quotaLimitBytes: int (required, 0..10 PB)
+//   - quotaUsageBytes: int (required, 0..10 PB; may exceed quotaLimitBytes when over quota)
+//   - availableBytes: int (required, 0..10 PB)
+//   - syncState: string (required, enum: IDLE|SYNCING|SYNCED|ERROR)
+//   - syncCursor: string (optional, 0..512)
+//   - primaryAccount: bool (required)
+//   - lastErrorMessage: string (optional, 0..1000)
+//   - lastSyncedAt: timestamp (optional, <= request.time)
+//   - lastQuotaCheckedAt: timestamp (optional, <= request.time)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time on create/update, >= existing on update)
+//
+// Collection: /users/{userId}/folders/{folderId}
+// Document ID: Deterministic ID fld_<hex> (^[a-zA-Z0-9_-]{1,128}$)
+// Fields:
+//   - userId: string (required, immutable, == userId)
+//   - storageAccountId: string (required, immutable, valid ID; must exist after create)
+//   - providerFolderId: string (required, immutable, 1..256)
+//   - name: string (required, 1..512)
+//   - parentFolderId: string (optional, valid ID, != folderId to block self-parenting)
+//   - providerParentId: string (optional, 0..256)
+//   - virtualPath: string (required, 1..2048, starts with '/', no '..' traversal segment)
+//   - trashed: bool (required)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time on create/update, >= existing on update)
+//
+// Collection: /users/{userId}/files/{fileId}
+// Document ID: Deterministic ID fil_<hex> (^[a-zA-Z0-9_-]{1,128}$)
+// Fields:
+//   - userId: string (required, immutable, == userId)
+//   - storageAccountId: string (required, immutable, valid ID; must exist after create)
+//   - providerFileId: string (required, immutable, 1..256)
+//   - name: string (required, 1..512)
+//   - mimeType: string (required, 3..255, type/subtype[; params])
+//   - category: string (required, enum: DOCUMENT|IMAGE|VIDEO|AUDIO|ARCHIVE|SPREADSHEET|PRESENTATION|PDF|OTHER)
+//   - sizeBytes: int (required, 0..10 PB)
+//   - folderId: string (optional, valid ID)
+//   - providerParentId: string (optional, 0..256)
+//   - virtualPath: string (required, 1..2048, starts with '/', no '..' traversal segment)
+//   - webViewLink: string (optional, 9..1024, https:// URL)
+//   - thumbnailLink: string (optional, 9..1024, https:// URL)
+//   - md5Checksum: string (optional, ^[0-9a-fA-F]{32}$)
+//   - trashed: bool (required)
+//   - driveModifiedEpochMs: int (optional, 0..4102444800000)
+//   - trashedAt: timestamp (optional when trashed == true, forbidden when trashed == false, <= request.time)
+//   - syncedAt: timestamp (optional, <= request.time)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time on create/update, >= existing on update)
+//
+// Collection: /users/{userId}/uploadSessions/{sessionId}
+// Document ID: up_<hex> (^[a-zA-Z0-9_-]{1,128}$)
+// Fields:
+//   - userId: string (required, immutable, == userId)
+//   - fileName: string (required, immutable, 1..512)
+//   - mimeType: string (required, immutable, 3..255, type/subtype[; params])
+//   - totalBytes: int (required, immutable, 0..10 PB)
+//   - uploadedBytes: int (required, 0..10 PB, <= totalBytes, == 0 on create; may reset to 0 on resumable session expiry)
+//   - targetAccountId: string (optional, valid ID; must exist after create, or after update
+//       when added/changed; required when status == COMPLETED)
+//   - targetAccountEmail: string (optional, 3..320, email format)
+//   - targetFolderId: string (optional, valid ID)
+//   - providerFileId: string (optional, 0..256)
+//   - status: string (required, enum: QUEUED|ROUTING|UPLOADING|PAUSED|COMPLETED|FAILED|CANCELLED;
+//       == QUEUED on create; transitions out of COMPLETED or CANCELLED denied on update;
+//       COMPLETED requires uploadedBytes == totalBytes and targetAccountId present)
+//   - retryCount: int (required, 0..50, == 0 on create, >= existing on update)
+//   - dedupeKey: string (required, immutable, 1..256)
+//   - errorMessage: string (optional, 0..1000)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time on create/update, >= existing on update)
+//
+// Collection: /users/{userId}/auditLogs/{logId}
+// Document ID: Auto-generated ID (^[a-zA-Z0-9_-]{1,128}$)
+// Access: User-managed activity logs — append-only (update denied); owner delete
+//   allowed for clearAllAuditLogs().
+// Fields:
+//   - userId: string (required, == userId)
+//   - action: string (required, 1..100, ^[A-Z0-9_]+$)
+//   - severity: string (required, enum: INFO|WARNING|ERROR)
+//   - message: string (required, 1..1000)
+//   - accountId: string (optional, valid ID; no exists() check so deleted items still log)
+//   - fileId: string (optional, valid ID; no exists() check so deleted items still log)
+//   - createdAt: timestamp (required, == request.time)
+//
+// Note: Optional fields are omitted (or removed via FieldValue.delete()), never set to null.
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -7,12 +136,23 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
     function isSignedIn() {
       return request.auth != null;
     }
 
     function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
+      return isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function isAnonymousUser() {
+      return isSignedIn() &&
+        'firebase' in request.auth.token &&
+        request.auth.token.firebase is map &&
+        request.auth.token.firebase.get('sign_in_provider', '') == 'anonymous';
     }
 
     function incoming() {
@@ -24,7 +164,22 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalId(data, field) {
+      return !(field in data) || isValidId(data[field]);
+    }
+
+    function isValidByteSize(value) {
+      return value is int && value >= 0 && value <= 10000000000000000;
+    }
+
+    function isValidEpochMs(value) {
+      return value is int && value >= 0 && value <= 4102444800000;
     }
 
     function isValidTimestamp(ts) {
@@ -38,6 +193,71 @@ service cloud.firestore {
     function isValidOptionalTimestamp(data, field) {
       return !(field in data) || isValidTimestamp(data[field]);
     }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 320 &&
+        email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    function isValidOptionalEmail(data, field) {
+      return !(field in data) || isValidEmail(data[field]);
+    }
+
+    function isValidUserEmailForAuth(email, userId) {
+      return isValidEmail(email) && (
+        (request.auth.token.get('email_verified', false) == true && 'email' in request.auth.token)
+          ? email == request.auth.token.email
+          : (!('email' in request.auth.token) &&
+              (isAnonymousUser()
+                ? email == 'guest-' + userId + '@local.invalid'
+                : email == 'user-' + userId + '@local.invalid'))
+      );
+    }
+
+    function isValidOptionalHttpsUrl(data, field, maxLen) {
+      return !(field in data) || (
+        data[field] is string &&
+        data[field].size() >= 9 &&
+        data[field].size() <= maxLen &&
+        data[field].matches('^https://[^\\s/]+(/.*)?$')
+      );
+    }
+
+    function isValidVirtualPath(path) {
+      return path is string &&
+        path.size() >= 1 &&
+        path.size() <= 2048 &&
+        path.matches('^/.*') &&
+        !path.matches('.*/\\.\\.(/.*|$)') &&
+        path != '/..';
+    }
+
+    function isValidHexColor(color) {
+      return color is string && color.matches('^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$');
+    }
+
+    function isValidMimeType(mime) {
+      return mime is string &&
+        mime.size() >= 3 &&
+        mime.size() <= 255 &&
+        mime.matches('^[a-zA-Z0-9.+\\-_]+/[a-zA-Z0-9.+\\-_]+(;.*)?$');
+    }
+
+    function isValidOptionalMd5(data, field) {
+      return !(field in data) || (
+        data[field] is string && data[field].matches('^[0-9a-fA-F]{32}$')
+      );
+    }
+
+    function storageAccountExistsAfter(userId, accountId) {
+      return existsAfter(/databases/$(database)/documents/users/$(userId)/storageAccounts/$(accountId));
+    }
+
+    // ===============================================================
+    // Enum Validators
+    // ===============================================================
 
     function isValidRoutingStrategy(s) {
       return s in ['AUTOMATIC', 'LEAST_USED', 'MOST_FREE_SPACE', 'MANUAL'];
@@ -67,12 +287,16 @@ service cloud.firestore {
       return s in ['INFO', 'WARNING', 'ERROR'];
     }
 
+    // ===============================================================
+    // Domain Validators (invoked on BOTH create and update)
+    // ===============================================================
+
     function isValidUserProfile(data, userId) {
       return data.userId == userId &&
-        data.email is string && data.email.size() >= 3 && data.email.size() <= 320 &&
+        isValidEmail(data.email) &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
-        isValidOptionalString(data, 'avatarUrl', 1024) &&
-        isValidOptionalString(data, 'primaryAccountId', 128) &&
+        isValidOptionalHttpsUrl(data, 'avatarUrl', 1024) &&
+        isValidOptionalId(data, 'primaryAccountId') &&
         isValidRoutingStrategy(data.routingStrategy) &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
@@ -80,15 +304,15 @@ service cloud.firestore {
 
     function isValidStorageAccount(data, userId) {
       return data.userId == userId &&
-        data.googleEmail is string && data.googleEmail.size() >= 3 && data.googleEmail.size() <= 320 &&
+        isValidEmail(data.googleEmail) &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
-        isValidOptionalString(data, 'avatarUrl', 1024) &&
-        data.accountColor is string && data.accountColor.size() >= 4 && data.accountColor.size() <= 16 &&
+        isValidOptionalHttpsUrl(data, 'avatarUrl', 1024) &&
+        isValidHexColor(data.accountColor) &&
         isValidAccountStatus(data.status) &&
         isValidQuotaStatus(data.quotaStatus) &&
-        data.quotaLimitBytes is number && data.quotaLimitBytes >= 0 &&
-        data.quotaUsageBytes is number && data.quotaUsageBytes >= 0 &&
-        data.availableBytes is number && data.availableBytes >= 0 &&
+        isValidByteSize(data.quotaLimitBytes) &&
+        isValidByteSize(data.quotaUsageBytes) &&
+        isValidByteSize(data.availableBytes) &&
         isValidSyncState(data.syncState) &&
         isValidOptionalString(data, 'syncCursor', 512) &&
         data.primaryAccount is bool &&
@@ -101,12 +325,12 @@ service cloud.firestore {
 
     function isValidVirtualFolder(data, userId) {
       return data.userId == userId &&
-        data.storageAccountId is string && isValidId(data.storageAccountId) &&
+        isValidId(data.storageAccountId) &&
         data.providerFolderId is string && data.providerFolderId.size() >= 1 && data.providerFolderId.size() <= 256 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 512 &&
-        isValidOptionalString(data, 'parentFolderId', 128) &&
+        isValidOptionalId(data, 'parentFolderId') &&
         isValidOptionalString(data, 'providerParentId', 256) &&
-        data.virtualPath is string && data.virtualPath.size() >= 1 && data.virtualPath.size() <= 2048 &&
+        isValidVirtualPath(data.virtualPath) &&
         data.trashed is bool &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
@@ -114,21 +338,22 @@ service cloud.firestore {
 
     function isValidUnifiedFile(data, userId) {
       return data.userId == userId &&
-        data.storageAccountId is string && isValidId(data.storageAccountId) &&
+        isValidId(data.storageAccountId) &&
         data.providerFileId is string && data.providerFileId.size() >= 1 && data.providerFileId.size() <= 256 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 512 &&
-        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 255 &&
+        isValidMimeType(data.mimeType) &&
         isValidFileCategory(data.category) &&
-        data.sizeBytes is number && data.sizeBytes >= 0 &&
-        isValidOptionalString(data, 'folderId', 128) &&
+        isValidByteSize(data.sizeBytes) &&
+        isValidOptionalId(data, 'folderId') &&
         isValidOptionalString(data, 'providerParentId', 256) &&
-        data.virtualPath is string && data.virtualPath.size() >= 1 && data.virtualPath.size() <= 2048 &&
-        isValidOptionalString(data, 'webViewLink', 1024) &&
-        isValidOptionalString(data, 'thumbnailLink', 1024) &&
-        isValidOptionalString(data, 'md5Checksum', 128) &&
+        isValidVirtualPath(data.virtualPath) &&
+        isValidOptionalHttpsUrl(data, 'webViewLink', 1024) &&
+        isValidOptionalHttpsUrl(data, 'thumbnailLink', 1024) &&
+        isValidOptionalMd5(data, 'md5Checksum') &&
         data.trashed is bool &&
-        (!('driveModifiedEpochMs' in data) || (data.driveModifiedEpochMs is number && data.driveModifiedEpochMs >= 0)) &&
+        (!('driveModifiedEpochMs' in data) || isValidEpochMs(data.driveModifiedEpochMs)) &&
         isValidOptionalTimestamp(data, 'trashedAt') &&
+        (data.trashed == true || !('trashedAt' in data)) &&
         isValidOptionalTimestamp(data, 'syncedAt') &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
@@ -137,15 +362,17 @@ service cloud.firestore {
     function isValidUploadSession(data, userId) {
       return data.userId == userId &&
         data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 512 &&
-        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 255 &&
-        data.totalBytes is number && data.totalBytes >= 0 &&
-        data.uploadedBytes is number && data.uploadedBytes >= 0 &&
-        isValidOptionalString(data, 'targetAccountId', 128) &&
-        isValidOptionalString(data, 'targetAccountEmail', 320) &&
-        isValidOptionalString(data, 'targetFolderId', 128) &&
+        isValidMimeType(data.mimeType) &&
+        isValidByteSize(data.totalBytes) &&
+        isValidByteSize(data.uploadedBytes) &&
+        data.uploadedBytes <= data.totalBytes &&
+        isValidOptionalId(data, 'targetAccountId') &&
+        isValidOptionalEmail(data, 'targetAccountEmail') &&
+        isValidOptionalId(data, 'targetFolderId') &&
         isValidOptionalString(data, 'providerFileId', 256) &&
         isValidUploadStatus(data.status) &&
-        data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 50 &&
+        (data.status != 'COMPLETED' || (data.uploadedBytes == data.totalBytes && 'targetAccountId' in data)) &&
+        data.retryCount is int && data.retryCount >= 0 && data.retryCount <= 50 &&
         data.dedupeKey is string && data.dedupeKey.size() >= 1 && data.dedupeKey.size() <= 256 &&
         isValidOptionalString(data, 'errorMessage', 1000) &&
         isValidTimestamp(data.createdAt) &&
@@ -154,30 +381,42 @@ service cloud.firestore {
 
     function isValidAuditLog(data, userId) {
       return data.userId == userId &&
-        data.action is string && data.action.size() >= 1 && data.action.size() <= 100 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 100 && data.action.matches('^[A-Z0-9_]+$') &&
         isValidAuditSeverity(data.severity) &&
         data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
-        isValidOptionalString(data, 'accountId', 128) &&
-        isValidOptionalString(data, 'fileId', 128) &&
+        isValidOptionalId(data, 'accountId') &&
+        isValidOptionalId(data, 'fileId') &&
         isValidTimestamp(data.createdAt);
     }
 
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
+      allow get: if isOwner(userId);
       allow list: if false;
 
-      allow create: if isOwner(userId) && isValidId(userId) &&
+      allow create: if isOwner(userId) &&
         incoming().keys().hasAll(['userId', 'email', 'displayName', 'routingStrategy', 'createdAt', 'updatedAt']) &&
         incoming().keys().hasOnly(['userId', 'email', 'displayName', 'avatarUrl', 'primaryAccountId', 'routingStrategy', 'createdAt', 'updatedAt']) &&
-        isValidUserProfile(incoming(), userId);
-
-      allow update: if isOwner(userId) && isValidId(userId) &&
         isValidUserProfile(incoming(), userId) &&
+        isValidUserEmailForAuth(incoming().email, userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (!('primaryAccountId' in incoming()) || storageAccountExistsAfter(userId, incoming().primaryAccountId));
+
+      allow update: if isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        (incoming().email == existing().email || isValidUserEmailForAuth(incoming().email, userId)) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'primaryAccountId', 'routingStrategy', 'updatedAt']);
+        incoming().updatedAt == request.time &&
+        incoming().updatedAt >= existing().updatedAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'avatarUrl', 'primaryAccountId', 'routingStrategy', 'updatedAt']) &&
+        (!('primaryAccountId' in incoming()) || incoming().primaryAccountId == existing().get('primaryAccountId', '') || storageAccountExistsAfter(userId, incoming().primaryAccountId));
 
-      allow delete: if isOwner(userId) && isValidId(userId);
+      allow delete: if isOwner(userId);
 
       match /storageAccounts/{accountId} {
         allow get: if isOwner(userId) && isValidId(accountId);
@@ -195,14 +434,19 @@ service cloud.firestore {
             'syncState', 'syncCursor', 'primaryAccount', 'lastErrorMessage',
             'lastSyncedAt', 'lastQuotaCheckedAt', 'createdAt', 'updatedAt'
           ]) &&
-          isValidStorageAccount(incoming(), userId);
+          isValidStorageAccount(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
 
         allow update: if isOwner(userId) && isValidId(accountId) &&
           isValidStorageAccount(incoming(), userId) &&
           incoming().userId == existing().userId &&
+          incoming().googleEmail == existing().googleEmail &&
           incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().updatedAt >= existing().updatedAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'googleEmail', 'displayName', 'avatarUrl', 'accountColor', 'status',
+            'displayName', 'avatarUrl', 'accountColor', 'status',
             'quotaStatus', 'quotaLimitBytes', 'quotaUsageBytes', 'availableBytes',
             'syncState', 'syncCursor', 'primaryAccount', 'lastErrorMessage',
             'lastSyncedAt', 'lastQuotaCheckedAt', 'updatedAt'
@@ -225,14 +469,21 @@ service cloud.firestore {
             'parentFolderId', 'providerParentId', 'virtualPath', 'trashed',
             'createdAt', 'updatedAt'
           ]) &&
-          isValidVirtualFolder(incoming(), userId);
+          isValidVirtualFolder(incoming(), userId) &&
+          (!('parentFolderId' in incoming()) || incoming().parentFolderId != folderId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          storageAccountExistsAfter(userId, incoming().storageAccountId);
 
         allow update: if isOwner(userId) && isValidId(folderId) &&
           isValidVirtualFolder(incoming(), userId) &&
+          (!('parentFolderId' in incoming()) || incoming().parentFolderId != folderId) &&
           incoming().userId == existing().userId &&
           incoming().storageAccountId == existing().storageAccountId &&
           incoming().providerFolderId == existing().providerFolderId &&
           incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().updatedAt >= existing().updatedAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'parentFolderId', 'providerParentId', 'virtualPath', 'trashed', 'updatedAt'
           ]);
@@ -255,7 +506,10 @@ service cloud.firestore {
             'webViewLink', 'thumbnailLink', 'md5Checksum', 'trashed',
             'driveModifiedEpochMs', 'trashedAt', 'syncedAt', 'createdAt', 'updatedAt'
           ]) &&
-          isValidUnifiedFile(incoming(), userId);
+          isValidUnifiedFile(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          storageAccountExistsAfter(userId, incoming().storageAccountId);
 
         allow update: if isOwner(userId) && isValidId(fileId) &&
           isValidUnifiedFile(incoming(), userId) &&
@@ -263,6 +517,8 @@ service cloud.firestore {
           incoming().storageAccountId == existing().storageAccountId &&
           incoming().providerFileId == existing().providerFileId &&
           incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().updatedAt >= existing().updatedAt &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'mimeType', 'category', 'sizeBytes', 'folderId', 'providerParentId',
             'virtualPath', 'webViewLink', 'thumbnailLink', 'md5Checksum', 'trashed',
@@ -286,13 +542,26 @@ service cloud.firestore {
             'targetAccountId', 'targetAccountEmail', 'targetFolderId', 'providerFileId',
             'status', 'retryCount', 'dedupeKey', 'errorMessage', 'createdAt', 'updatedAt'
           ]) &&
-          isValidUploadSession(incoming(), userId);
+          isValidUploadSession(incoming(), userId) &&
+          incoming().status == 'QUEUED' &&
+          incoming().uploadedBytes == 0 &&
+          incoming().retryCount == 0 &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (!('targetAccountId' in incoming()) || storageAccountExistsAfter(userId, incoming().targetAccountId));
 
         allow update: if isOwner(userId) && isValidId(sessionId) &&
           isValidUploadSession(incoming(), userId) &&
+          existing().status != 'COMPLETED' &&
+          existing().status != 'CANCELLED' &&
+          incoming().retryCount >= existing().retryCount &&
           incoming().userId == existing().userId &&
           incoming().dedupeKey == existing().dedupeKey &&
           incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().updatedAt >= existing().updatedAt &&
+          (!('targetAccountId' in incoming() && incoming().targetAccountId != existing().get('targetAccountId', '')) ||
+            storageAccountExistsAfter(userId, incoming().targetAccountId)) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'uploadedBytes', 'targetAccountId', 'targetAccountEmail', 'targetFolderId',
             'providerFileId', 'status', 'retryCount', 'errorMessage', 'updatedAt'
@@ -308,8 +577,10 @@ service cloud.firestore {
         allow create: if isOwner(userId) && isValidId(logId) &&
           incoming().keys().hasAll(['userId', 'action', 'severity', 'message', 'createdAt']) &&
           incoming().keys().hasOnly(['userId', 'action', 'severity', 'message', 'accountId', 'fileId', 'createdAt']) &&
-          isValidAuditLog(incoming(), userId);
+          isValidAuditLog(incoming(), userId) &&
+          incoming().createdAt == request.time;
 
+        // Append-only audit entries; delete remains allowed for clearAllAuditLogs() in Settings.
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(logId);
       }
