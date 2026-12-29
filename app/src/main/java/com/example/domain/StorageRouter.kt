@@ -54,34 +54,37 @@ object StorageRouter {
 
         val healthyAccounts = accounts.filter { it.accountStatus == AccountStatus.READY }
         val needsReauthCount = accounts.count { it.accountStatus == AccountStatus.NEEDS_REAUTH }
-        val unverifiedCount = healthyAccounts.count { it.resolvedQuotaStatus != QuotaStatus.VERIFIED }
+        val unverifiedCount = healthyAccounts.count { !it.resolvedQuotaStatus.isQuotaKnown }
 
         if (healthyAccounts.isEmpty()) {
             return RoutingResult.Rejected(
                 reason = if (needsReauthCount > 0) {
-                    "$needsReauthCount account(s) need re-authentication before uploading."
+                    "$needsReauthCount Drive(s) need re-auth."
                 } else {
-                    "No connected accounts are currently ready to accept uploads."
+                    "No ready Drives."
                 },
                 requiresReauthCount = needsReauthCount
             )
         }
 
-        val verifiedHealthy = healthyAccounts.filter {
-            it.resolvedQuotaStatus == QuotaStatus.VERIFIED && it.quotaLimitBytes > 0L
+        val knownHealthy = healthyAccounts.filter {
+            it.resolvedQuotaStatus.isQuotaKnown && it.quotaLimitBytes > 0L
         }
-        if (verifiedHealthy.isEmpty()) {
+        if (knownHealthy.isEmpty()) {
             return RoutingResult.Rejected(
-                reason = "Quota has not been verified for your ready account(s). Refresh quota before uploading.",
+                reason = "Refresh Drive quota first.",
                 unverifiedQuotaCount = unverifiedCount
             )
         }
 
-        val fitting = verifiedHealthy.filter { it.availableBytes >= fileSizeBytes.coerceAtLeast(1L) }
+        val fitting = knownHealthy.filter {
+            it.resolvedQuotaStatus == QuotaStatus.VERIFIED &&
+                it.availableBytes >= fileSizeBytes.coerceAtLeast(1L)
+        }
         if (fitting.isEmpty()) {
-            val maxFree = verifiedHealthy.maxOfOrNull { it.availableBytes } ?: 0L
+            val maxFree = knownHealthy.maxOfOrNull { it.availableBytes } ?: 0L
             return RoutingResult.Rejected(
-                reason = "File exceeds the largest verified single-account free quota (${com.example.data.model.formatBytes(maxFree)} available).",
+                reason = "Too large (max ${com.example.data.model.formatBytes(maxFree)} free).",
                 unverifiedQuotaCount = unverifiedCount,
                 maxSingleAccountFreeBytes = maxFree
             )
@@ -92,7 +95,7 @@ object StorageRouter {
                 val chosen = fitting.maxByOrNull { it.availableBytes }!!
                 RoutingResult.Selected(
                     account = chosen,
-                    reason = "Most verified free space (${com.example.data.model.formatBytes(chosen.availableBytes)} available)."
+                    reason = "Most free (${com.example.data.model.formatBytes(chosen.availableBytes)})."
                 )
             }
             RoutingStrategy.LEAST_USED -> {
@@ -100,21 +103,23 @@ object StorageRouter {
                 val pct = (chosen.usageFraction * 100f).toInt()
                 RoutingResult.Selected(
                     account = chosen,
-                    reason = "Lowest utilization ($pct% used)."
+                    reason = "Least used ($pct%)."
                 )
             }
             RoutingStrategy.AUTOMATIC, RoutingStrategy.MANUAL -> {
-                val preferredPrimary = fitting.firstOrNull {
-                    (primaryAccountId != null && it.id == primaryAccountId) || it.primaryAccount
+                val preferredPrimary = if (!primaryAccountId.isNullOrBlank()) {
+                    fitting.firstOrNull { it.id == primaryAccountId }
+                } else {
+                    fitting.firstOrNull { it.primaryAccount }
                 }
                 // Prefer primary account when it stays under 85% utilized after this upload
                 if (preferredPrimary != null && preferredPrimary.quotaLimitBytes > 0L) {
-                    val projectedFraction = (preferredPrimary.quotaUsageBytes + fileSizeBytes).toDouble() /
+                    val projectedFraction = (preferredPrimary.quotaUsageBytes.toDouble() + fileSizeBytes.coerceAtLeast(0L).toDouble()) /
                         preferredPrimary.quotaLimitBytes.toDouble()
                     if (projectedFraction <= 0.85) {
                         return RoutingResult.Selected(
                             account = preferredPrimary,
-                            reason = "Primary account selected with healthy headroom."
+                            reason = "Primary Drive."
                         )
                     }
                 }
@@ -127,7 +132,7 @@ object StorageRouter {
                 }!!
                 RoutingResult.Selected(
                     account = chosen,
-                    reason = "Balanced automatic selection (${com.example.data.model.formatBytes(chosen.availableBytes)} free)."
+                    reason = "Balanced (${com.example.data.model.formatBytes(chosen.availableBytes)} free)."
                 )
             }
         }
@@ -140,25 +145,26 @@ object StorageRouter {
     ): RoutingResult {
         return when {
             account.accountStatus == AccountStatus.DISCONNECTED ->
-                RoutingResult.Rejected("${account.googleEmail} is disconnected. Reconnect it before uploading.")
+                RoutingResult.Rejected("${account.googleEmail} disconnected.")
             account.accountStatus == AccountStatus.NEEDS_REAUTH ->
-                RoutingResult.Rejected("${account.googleEmail} requires re-authentication.", requiresReauthCount = 1)
+                RoutingResult.Rejected("${account.googleEmail} needs re-auth.", requiresReauthCount = 1)
             account.accountStatus != AccountStatus.READY ->
-                RoutingResult.Rejected("${account.googleEmail} is unavailable (${account.accountStatus.label}).")
-            account.resolvedQuotaStatus != QuotaStatus.VERIFIED || account.quotaLimitBytes <= 0L ->
+                RoutingResult.Rejected("${account.googleEmail} unavailable (${account.accountStatus.label}).")
+            !account.resolvedQuotaStatus.isQuotaKnown || account.quotaLimitBytes <= 0L ->
                 RoutingResult.Rejected(
-                    "Storage quota for ${account.googleEmail} is unverified. Refresh quota first.",
+                    "Refresh quota for ${account.googleEmail}.",
                     unverifiedQuotaCount = 1
                 )
-            account.availableBytes < fileSizeBytes.coerceAtLeast(1L) ->
+            account.resolvedQuotaStatus == QuotaStatus.FULL ||
+                account.availableBytes < fileSizeBytes.coerceAtLeast(1L) ->
                 RoutingResult.Rejected(
-                    "${account.googleEmail} has insufficient space (${com.example.data.model.formatBytes(account.availableBytes)} free).",
+                    "Insufficient space (${com.example.data.model.formatBytes(account.availableBytes)} free).",
                     maxSingleAccountFreeBytes = account.availableBytes
                 )
             else ->
                 RoutingResult.Selected(
                     account = account,
-                    reason = if (isManual) "Manually selected destination." else "Verified destination."
+                    reason = if (isManual) "Manual Drive." else "Verified Drive."
                 )
         }
     }
@@ -169,8 +175,8 @@ object StorageRouter {
         folders: List<VirtualFolderDoc>
     ): StoragePoolSummary {
         val activeAccounts = accounts.filter { it.accountStatus != AccountStatus.DISCONNECTED }
-        val verifiedAccounts = activeAccounts.filter {
-            it.resolvedQuotaStatus == QuotaStatus.VERIFIED && it.quotaLimitBytes > 0L
+        val knownAccounts = activeAccounts.filter {
+            it.resolvedQuotaStatus.isQuotaKnown && it.quotaLimitBytes > 0L
         }
         val activeFiles = files.filter { !it.trashed }
         val activeFolders = folders.filter { !it.trashed }
@@ -179,13 +185,13 @@ object StorageRouter {
         return StoragePoolSummary(
             totalAccounts = accounts.size,
             readyAccounts = accounts.count { it.accountStatus == AccountStatus.READY },
-            verifiedAccounts = verifiedAccounts.size,
-            unverifiedAccounts = activeAccounts.count { it.resolvedQuotaStatus != QuotaStatus.VERIFIED },
+            verifiedAccounts = knownAccounts.size,
+            unverifiedAccounts = activeAccounts.count { !it.resolvedQuotaStatus.isQuotaKnown },
             needsReauthAccounts = accounts.count { it.accountStatus == AccountStatus.NEEDS_REAUTH },
             disconnectedAccounts = accounts.count { it.accountStatus == AccountStatus.DISCONNECTED },
-            totalVirtualCapacityBytes = verifiedAccounts.sumOf { it.quotaLimitBytes },
-            verifiedUsedBytes = verifiedAccounts.sumOf { it.quotaUsageBytes },
-            verifiedAvailableBytes = verifiedAccounts.sumOf { it.availableBytes },
+            totalVirtualCapacityBytes = knownAccounts.sumOf { it.quotaLimitBytes },
+            verifiedUsedBytes = knownAccounts.sumOf { it.quotaUsageBytes },
+            verifiedAvailableBytes = knownAccounts.sumOf { it.availableBytes },
             totalFiles = activeFiles.size,
             totalFolders = activeFolders.size,
             trashedItems = trashedCount

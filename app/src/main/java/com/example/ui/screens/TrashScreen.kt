@@ -59,8 +59,8 @@ fun TrashScreen(
         Box(modifier = modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
             EmptyStateCard(
                 icon = Icons.Outlined.DeleteOutline,
-                title = "Trash is empty",
-                description = "Trashed Google Drive files and folders appear here so you can restore them or permanently delete them."
+                title = "Trash empty",
+                description = "Deleted items appear here."
             )
         }
         return
@@ -75,7 +75,7 @@ fun TrashScreen(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("Trash", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    "Restoring or permanently deleting updates Google Drive directly.",
+                    "Synced with Google Drive.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

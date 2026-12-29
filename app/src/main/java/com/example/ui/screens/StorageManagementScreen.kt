@@ -80,9 +80,9 @@ fun StorageManagementScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Storage Accounts", style = MaterialTheme.typography.headlineSmall)
+                    Text("Drives", style = MaterialTheme.typography.headlineSmall)
                     Text(
-                        "${accounts.size} of $MAX_CONNECTED_ACCOUNTS independent Google Drive accounts",
+                        "${accounts.size}/$MAX_CONNECTED_ACCOUNTS connected",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -94,7 +94,7 @@ fun StorageManagementScreen(
                 ) {
                     Icon(Icons.Outlined.AddCircleOutline, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Connect")
+                    Text("Add")
                 }
             }
         }
@@ -102,7 +102,7 @@ fun StorageManagementScreen(
         if (!isOAuthConfigured) {
             item {
                 InlineBanner(
-                    text = "OAuth Client ID missing. Add GOOGLE_DRIVE_OAUTH_CLIENT_ID in the AI Studio Secrets panel with redirect URI com.aistudio.ninelives.kqvxmz:/oauth2redirect and enable Google Drive API v3.",
+                    text = "GOOGLE_DRIVE_OAUTH_CLIENT_ID missing.",
                     isWarning = true
                 )
             }
@@ -112,18 +112,22 @@ fun StorageManagementScreen(
             item {
                 EmptyStateCard(
                     icon = Icons.Outlined.Cloud,
-                    title = "Ready for your first Google Drive",
-                    description = "Each connected account uses independent OAuth 2.0 PKCE credentials stored in your device's AES-256-GCM Android Keystore vault.",
+                    title = "No Drives",
+                    description = "Connect up to 9 Google Drives.",
                     action = {
                         Button(onClick = onConnectNewAccount, modifier = Modifier.height(48.dp)) {
-                            Text("Connect Google Drive")
+                            Text("Connect Drive")
                         }
                     }
                 )
             }
         } else {
             items(accounts, key = { it.id }) { acct ->
-                val isPrimary = acct.primaryAccount || profile?.primaryAccountId == acct.id
+                val isPrimary = if (!profile?.primaryAccountId.isNullOrBlank()) {
+                    profile.primaryAccountId == acct.id
+                } else {
+                    acct.primaryAccount
+                }
                 val isSyncing = acct.id in syncingAccountIds
                 val hasTokens = hasStoredTokens(acct.id)
                 val needsReconnect = acct.accountStatus == AccountStatus.DISCONNECTED ||
@@ -178,7 +182,7 @@ fun StorageManagementScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    "${formatBytes(acct.quotaUsageBytes)} used of ${formatBytes(acct.quotaLimitBytes)}",
+                                    "${formatBytes(acct.quotaUsageBytes)} / ${formatBytes(acct.quotaLimitBytes)}",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontFamily = JetBrainsMono
                                 )
@@ -194,7 +198,7 @@ fun StorageManagementScreen(
                                     .clip(RoundedCornerShape(4.dp))
                             )
                             Text(
-                                "Available: ${formatBytes(acct.availableBytes)} · Sync: ${acct.resolvedSyncState.label}",
+                                "${formatBytes(acct.availableBytes)} free · ${acct.resolvedSyncState.label}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -206,7 +210,7 @@ fun StorageManagementScreen(
 
                         if (!hasTokens && acct.accountStatus == AccountStatus.READY) {
                             InlineBanner(
-                                text = "Encrypted tokens are not present on this device. Reconnect to sync or upload from this device.",
+                                text = "Reconnect to sync on this device.",
                                 isWarning = true
                             )
                         }
@@ -263,7 +267,7 @@ fun StorageManagementScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text(if (isPrimary) "Primary Account" else "Set Primary")
+                                Text(if (isPrimary) "Primary" else "Set Primary")
                             }
                             if (acct.accountStatus != AccountStatus.DISCONNECTED) {
                                 TextButton(onClick = { onDisconnectClick(acct) }) {

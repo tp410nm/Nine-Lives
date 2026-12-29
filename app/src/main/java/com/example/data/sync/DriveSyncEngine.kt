@@ -21,6 +21,7 @@ import com.example.domain.VirtualPathReconstructor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import retrofit2.Response
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
@@ -34,15 +35,16 @@ data class SyncSummary(
     val itemsRemoved: Int
 )
 
+private class RateLimitedException(message: String) : Exception(message)
+
 /**
  * Incremental Google Drive API v3 sync engine.
  *
- * Fixes every defect from the legacy archive:
  * - Never wipes/recreates file records on sync; preserves deterministic IDs & metadata.
  * - Uses Drive Changes API (`changes/startPageToken` + `changes.list`) for incremental sync.
  * - Full pagination for both initial crawl and incremental deltas.
  * - Reconstructs full nested folder hierarchies via `VirtualPathReconstructor`.
- * - Exponential backoff retry on HTTP 429 / 5xx rate limits and transient errors.
+ * - Exponential backoff retry on HTTP 429 / 5xx and transient IO errors.
  * - Strictly isolated per account; a failing account never impacts others.
  */
 class DriveSyncEngine(
@@ -70,16 +72,17 @@ class DriveSyncEngine(
                 firestoreRepo.updateAccountStatus(
                     accountId = account.id,
                     status = AccountStatus.NEEDS_REAUTH,
-                    errorMessage = "Google Drive authorization expired. Reconnect this account."
+                    errorMessage = "Reconnect this Drive."
                 )
-                return Result.failure(GoogleOAuthManager.ReauthRequiredException("Authorization expired (401)."))
+                return Result.failure(GoogleOAuthManager.ReauthRequiredException("Auth expired (401)."))
             }
             if (!resp.isSuccessful) {
                 val status = if (resp.code() == 429) AccountStatus.RATE_LIMITED else AccountStatus.ERROR
                 val msg = "Quota check failed (HTTP ${resp.code()})."
                 firestoreRepo.updateAccountStatus(account.id, status = status, errorMessage = msg)
                 firestoreRepo.updateAccountQuota(account.id, QuotaStatus.UNAVAILABLE, 0L, 0L, 0L)
-                return Result.failure(IllegalStateException(msg))
+                val ex = if (resp.code() == 429) RateLimitedException(msg) else IllegalStateException(msg)
+                return Result.failure(ex)
             }
 
             val quota = resp.body()?.storageQuota
@@ -113,7 +116,7 @@ class DriveSyncEngine(
             firestoreRepo.updateAccountStatus(
                 accountId = account.id,
                 status = AccountStatus.ERROR,
-                errorMessage = e.localizedMessage ?: "Failed to refresh quota."
+                errorMessage = e.localizedMessage ?: "Quota refresh failed."
             )
             Result.failure(e)
         }
@@ -126,7 +129,7 @@ class DriveSyncEngine(
         forceFullSync: Boolean = false
     ): Result<SyncSummary> {
         if (account.accountStatus == AccountStatus.DISCONNECTED) {
-            return Result.failure(IllegalStateException("${account.googleEmail} is disconnected. Reconnect first."))
+            return Result.failure(IllegalStateException("${account.googleEmail} disconnected."))
         }
 
         firestoreRepo.updateAccountStatus(
@@ -150,8 +153,21 @@ class DriveSyncEngine(
                 return Result.failure(err)
             }
 
-            // Always refresh real storage quota before or during sync.
-            refreshQuota(account)
+            // Refresh quota; abort immediately if auth was revoked or rate-limited
+            val quotaRes = refreshQuota(account)
+            quotaRes.exceptionOrNull()?.let { qErr ->
+                if (qErr is GoogleOAuthManager.ReauthRequiredException || qErr is RateLimitedException) {
+                    firestoreRepo.updateAccountStatus(
+                        accountId = account.id,
+                        status = if (qErr is GoogleOAuthManager.ReauthRequiredException) {
+                            AccountStatus.NEEDS_REAUTH
+                        } else AccountStatus.RATE_LIMITED,
+                        syncState = SyncState.ERROR,
+                        errorMessage = qErr.message
+                    )
+                    return Result.failure(qErr)
+                }
+            }
 
             val localState = dao.getSyncState(userId, account.id)
             val savedCursor = if (forceFullSync) null else (localState?.changesPageToken ?: account.syncCursor)
@@ -162,32 +178,40 @@ class DriveSyncEngine(
                 .toMutableMap()
 
             if (!savedCursor.isNullOrBlank()) {
-                syncIncremental(userId, account, token, savedCursor, accountFolders)
+                syncIncremental(userId, account, token, savedCursor, accountFolders, localState)
             } else {
                 syncInitial(userId, account, token, accountFolders)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val msg = e.localizedMessage ?: "Synchronization failed."
+            val msg = e.localizedMessage ?: "Sync failed."
+            val status = when (e) {
+                is GoogleOAuthManager.ReauthRequiredException -> AccountStatus.NEEDS_REAUTH
+                is RateLimitedException -> AccountStatus.RATE_LIMITED
+                else -> AccountStatus.ERROR
+            }
             firestoreRepo.updateAccountStatus(
                 accountId = account.id,
-                status = AccountStatus.ERROR,
+                status = status,
                 syncState = SyncState.ERROR,
                 errorMessage = msg
             )
+            val existingLocal = dao.getSyncState(userId, account.id)
             dao.upsertSyncState(
                 LocalSyncStateEntity(
                     accountId = account.id,
                     userId = userId,
-                    changesPageToken = dao.getSyncState(userId, account.id)?.changesPageToken ?: account.syncCursor,
+                    changesPageToken = existingLocal?.changesPageToken ?: account.syncCursor,
+                    lastFullSyncEpochMs = existingLocal?.lastFullSyncEpochMs ?: 0L,
+                    lastIncrementalSyncEpochMs = existingLocal?.lastIncrementalSyncEpochMs ?: 0L,
                     lastError = msg
                 )
             )
             firestoreRepo.logAudit(
                 action = "SYNC_FAILED",
                 severity = AuditSeverity.ERROR,
-                message = "Sync failed for ${account.googleEmail}: $msg",
+                message = "Sync failed (${account.googleEmail}): $msg",
                 accountId = account.id
             )
             Result.failure(e)
@@ -204,8 +228,14 @@ class DriveSyncEngine(
 
         // Capture startPageToken before crawling so concurrent Drive edits aren't missed.
         val tokenResp = executeWithRetry { driveApi.getStartPageToken(bearer) }
+        if (tokenResp.code() == 401) {
+            throw GoogleOAuthManager.ReauthRequiredException("Auth expired during sync.")
+        }
+        if (tokenResp.code() == 429) {
+            throw RateLimitedException("Drive rate limit reached (429).")
+        }
         if (!tokenResp.isSuccessful) {
-            throw IllegalStateException("Failed to acquire Drive change token (HTTP ${tokenResp.code()}).")
+            throw IllegalStateException("Failed to get change token (HTTP ${tokenResp.code()}).")
         }
         val startPageToken = tokenResp.body()?.startPageToken
 
@@ -224,10 +254,13 @@ class DriveSyncEngine(
                 )
             }
             if (listResp.code() == 401) {
-                throw GoogleOAuthManager.ReauthRequiredException("Authorization expired during sync.")
+                throw GoogleOAuthManager.ReauthRequiredException("Auth expired during sync.")
+            }
+            if (listResp.code() == 429) {
+                throw RateLimitedException("Drive rate limit reached (429).")
             }
             if (!listResp.isSuccessful) {
-                throw IllegalStateException("Drive file listing failed (HTTP ${listResp.code()}).")
+                throw IllegalStateException("Drive listing failed (HTTP ${listResp.code()}).")
             }
             val body = listResp.body() ?: break
             for (dto in body.files) {
@@ -291,7 +324,7 @@ class DriveSyncEngine(
         firestoreRepo.logAudit(
             action = "SYNC_INITIAL_COMPLETED",
             severity = AuditSeverity.INFO,
-            message = "Initial sync for ${account.googleEmail}: ${finalFolders.size} folders, ${finalFiles.size} files.",
+            message = "Initial sync ${account.googleEmail}: ${finalFolders.size} folders, ${finalFiles.size} files.",
             accountId = account.id
         )
         return Result.success(
@@ -311,7 +344,8 @@ class DriveSyncEngine(
         account: StorageAccountDoc,
         token: String,
         startCursor: String,
-        folderMap: MutableMap<String, VirtualFolderDoc>
+        folderMap: MutableMap<String, VirtualFolderDoc>,
+        localState: LocalSyncStateEntity?
     ): Result<SyncSummary> {
         val bearer = "Bearer $token"
         var pageToken: String? = startCursor
@@ -327,14 +361,17 @@ class DriveSyncEngine(
                 driveApi.listChanges(bearer = bearer, pageToken = pageToken!!)
             }
             if (resp.code() == 401) {
-                throw GoogleOAuthManager.ReauthRequiredException("Authorization expired during incremental sync.")
+                throw GoogleOAuthManager.ReauthRequiredException("Auth expired during sync.")
+            }
+            if (resp.code() == 429) {
+                throw RateLimitedException("Drive rate limit reached (429).")
             }
             if (resp.code() == 410) {
-                // Expired change token — gracefully re-baseline via full upsert (still preserving IDs!).
+                // Expired change token — gracefully re-baseline via full upsert (preserving IDs).
                 return syncInitial(userId, account, token, folderMap)
             }
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Drive changes query failed (HTTP ${resp.code()}).")
+                throw IllegalStateException("Drive changes failed (HTTP ${resp.code()}).")
             }
             val body = resp.body() ?: break
             for (change in body.changes) {
@@ -342,6 +379,7 @@ class DriveSyncEngine(
                     if (change.fileId.isNotBlank()) removedIds.add(change.fileId)
                 } else {
                     val file = change.file
+                    if (file.id.isBlank()) continue
                     if (file.mimeType == DRIVE_FOLDER_MIME) {
                         changedFolders.add(file)
                     } else {
@@ -356,7 +394,10 @@ class DriveSyncEngine(
             safetyPages++
         } while (!pageToken.isNullOrBlank() && safetyPages < 50)
 
+        val previousPaths = VirtualPathReconstructor.buildFolderPaths(folderMap.values)
+        val changedFolderIds = mutableSetOf<String>()
         for (dto in changedFolders) {
+            changedFolderIds.add(dto.id)
             val parentProviderId = dto.parents?.firstOrNull()
             folderMap[dto.id] = VirtualFolderDoc(
                 id = deterministicDocId("fld", account.id, dto.id),
@@ -371,9 +412,12 @@ class DriveSyncEngine(
             )
         }
         val folderPaths = VirtualPathReconstructor.buildFolderPaths(folderMap.values)
-        val foldersToUpsert = changedFolders.mapNotNull { dto ->
-            folderMap[dto.id]?.let { it.copy(virtualPath = folderPaths[dto.id] ?: "/${it.name}") }
-        }
+        // Upsert changed folders plus any descendant folders whose virtualPath shifted
+        val foldersToUpsert = folderMap.values.filter { f ->
+            val newPath = folderPaths[f.providerFolderId] ?: "/${f.name}"
+            f.providerFolderId in changedFolderIds || previousPaths[f.providerFolderId] != newPath
+        }.map { it.copy(virtualPath = folderPaths[it.providerFolderId] ?: "/${it.name}") }
+
         if (foldersToUpsert.isNotEmpty()) {
             firestoreRepo.upsertFoldersBatch(foldersToUpsert).getOrThrow()
         }
@@ -402,6 +446,7 @@ class DriveSyncEngine(
                 accountId = account.id,
                 userId = userId,
                 changesPageToken = newStartPageToken,
+                lastFullSyncEpochMs = localState?.lastFullSyncEpochMs ?: 0L,
                 lastIncrementalSyncEpochMs = now,
                 lastError = null
             )
@@ -418,7 +463,7 @@ class DriveSyncEngine(
             firestoreRepo.logAudit(
                 action = "SYNC_INCREMENTAL_COMPLETED",
                 severity = AuditSeverity.INFO,
-                message = "Incremental sync for ${account.googleEmail}: +${filesToUpsert.size} files, +${foldersToUpsert.size} folders, -$removedCount removed.",
+                message = "Synced ${account.googleEmail}: +${filesToUpsert.size} files, +${foldersToUpsert.size} folders, -$removedCount.",
                 accountId = account.id
             )
         }
@@ -472,17 +517,26 @@ class DriveSyncEngine(
         var backoffMs = 800L
         while (true) {
             attempt++
-            val resp = block()
-            val retryable = resp.code() == 429 || resp.code() in 500..504
-            if (!retryable || attempt >= maxAttempts) return resp
+            try {
+                val resp = block()
+                val retryable = resp.code() == 429 || resp.code() in 500..504
+                if (!retryable || attempt >= maxAttempts) return resp
+            } catch (e: IOException) {
+                if (attempt >= maxAttempts) throw e
+            }
             delay(backoffMs)
             backoffMs *= 2
         }
     }
 
     private fun parseIsoEpochMs(raw: String?): Long {
-        if (raw.isNullOrBlank()) return System.currentTimeMillis()
-        val formats = listOf("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", "yyyy-MM-dd'T'HH:mm:ss'Z'")
+        if (raw.isNullOrBlank()) return 0L
+        val formats = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        )
         for (fmt in formats) {
             try {
                 val parser = SimpleDateFormat(fmt, Locale.US).apply {
@@ -491,6 +545,6 @@ class DriveSyncEngine(
                 parser.parse(raw)?.let { return it.time }
             } catch (_: Exception) { }
         }
-        return System.currentTimeMillis()
+        return 0L
     }
 }

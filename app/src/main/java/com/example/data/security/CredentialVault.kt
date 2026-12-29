@@ -55,21 +55,27 @@ class CredentialVault(context: Context) {
 
     fun removeTokens(accountId: String) {
         synchronized(lock) {
-            prefs.edit().remove("tok_$accountId").apply()
+            prefs.edit().remove("tok_$accountId").commit()
         }
     }
 
     fun hasTokens(accountId: String): Boolean = getTokens(accountId) != null
 
     /**
-     * Stores pending PKCE OAuth state (codeVerifier + target account metadata) transiently
-     * during the Custom Tab browser authorization round-trip.
+     * Stores pending PKCE OAuth state (userId + codeVerifier + target account metadata) transiently
+     * during the browser authorization round-trip.
      */
-    fun savePendingOAuthState(state: String, codeVerifier: String, reconnectAccountId: String?) {
+    fun savePendingOAuthState(
+        state: String,
+        codeVerifier: String,
+        reconnectAccountId: String?,
+        userId: String = ""
+    ) {
         val json = JSONObject().apply {
             put("state", state)
             put("codeVerifier", codeVerifier)
             put("reconnectAccountId", reconnectAccountId ?: JSONObject.NULL)
+            put("userId", userId)
             put("createdAt", System.currentTimeMillis())
         }.toString()
         putEncrypted(KEY_PENDING_OAUTH, json)
@@ -78,7 +84,7 @@ class CredentialVault(context: Context) {
     fun consumePendingOAuthState(): PendingOAuthState? {
         val plaintext = getDecrypted(KEY_PENDING_OAUTH) ?: return null
         synchronized(lock) {
-            prefs.edit().remove(KEY_PENDING_OAUTH).apply()
+            prefs.edit().remove(KEY_PENDING_OAUTH).commit()
         }
         return try {
             val json = JSONObject(plaintext)
@@ -88,7 +94,8 @@ class CredentialVault(context: Context) {
             val state = json.optString("state").takeIf { it.isNotBlank() } ?: return null
             val verifier = json.optString("codeVerifier").takeIf { it.isNotBlank() } ?: return null
             val reconnectId = if (json.isNull("reconnectAccountId")) null else json.optString("reconnectAccountId").takeIf { it.isNotBlank() }
-            PendingOAuthState(state, verifier, reconnectId)
+            val userId = json.optString("userId", "")
+            PendingOAuthState(state, verifier, reconnectId, userId)
         } catch (_: Exception) {
             null
         }
@@ -102,7 +109,7 @@ class CredentialVault(context: Context) {
             val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
             val encodedIv = Base64.encodeToString(iv, Base64.NO_WRAP)
             val encodedCt = Base64.encodeToString(ciphertext, Base64.NO_WRAP)
-            prefs.edit().putString(key, "v1:$encodedIv:$encodedCt").apply()
+            prefs.edit().putString(key, "v1:$encodedIv:$encodedCt").commit()
         }
     }
 
@@ -144,7 +151,8 @@ class CredentialVault(context: Context) {
     data class PendingOAuthState(
         val state: String,
         val codeVerifier: String,
-        val reconnectAccountId: String?
+        val reconnectAccountId: String?,
+        val userId: String = ""
     )
 
     companion object {

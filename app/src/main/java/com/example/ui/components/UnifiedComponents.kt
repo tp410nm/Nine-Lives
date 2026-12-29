@@ -100,7 +100,7 @@ fun UnifiedLogo(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "Unified Drive Console",
+                    text = "9-Drive Vault",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -169,7 +169,7 @@ fun PoolAllocationBar(
         var startX = 0f
         val verified = accounts.filter {
             it.accountStatus != AccountStatus.DISCONNECTED &&
-                it.resolvedQuotaStatus == QuotaStatus.VERIFIED &&
+                it.resolvedQuotaStatus.isQuotaKnown &&
                 it.quotaLimitBytes > 0L
         }
         for (acct in verified) {

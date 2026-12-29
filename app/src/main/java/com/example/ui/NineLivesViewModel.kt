@@ -10,6 +10,7 @@ import com.example.data.local.NineLivesDatabase
 import com.example.data.model.AccountStatus
 import com.example.data.model.AuditLogDoc
 import com.example.data.model.AuditSeverity
+import com.example.data.model.DRIVE_FOLDER_MIME
 import com.example.data.model.FileCategory
 import com.example.data.model.FileSortOption
 import com.example.data.model.MAX_CONNECTED_ACCOUNTS
@@ -26,6 +27,7 @@ import com.example.data.network.DriveUpdateFileRequest
 import com.example.data.network.GoogleOAuthManager
 import com.example.data.network.NetworkClient
 import com.example.data.security.CredentialVault
+import com.example.data.security.GuestSessionStore
 import com.example.data.sync.DriveSyncEngine
 import com.example.data.upload.UploadManager
 import com.example.domain.StorageRouter
@@ -44,6 +46,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import retrofit2.Response
 
 sealed interface DataState<out T> {
     data object Loading : DataState<Nothing>
@@ -59,24 +62,30 @@ data class BannerMessage(
 class NineLivesViewModel(
     private val appContext: Context,
     val currentUserId: String,
-    private val firestoreRepo: NineLivesFirestoreRepository,
+    val isLocalGuest: Boolean = false,
+    private val guestStore: GuestSessionStore,
+    private val firestoreRepo: NineLivesFirestoreRepository?,
     val oAuthManager: GoogleOAuthManager,
     private val vault: CredentialVault,
     private val database: NineLivesDatabase
 ) : ViewModel() {
 
-    private val syncEngine = DriveSyncEngine(
-        firestoreRepo = firestoreRepo,
-        dao = database.dao(),
-        oAuthManager = oAuthManager
-    )
+    private val syncEngine = firestoreRepo?.let {
+        DriveSyncEngine(
+            firestoreRepo = it,
+            dao = database.dao(),
+            oAuthManager = oAuthManager
+        )
+    }
 
-    private val uploadManager = UploadManager(
-        context = appContext,
-        dao = database.dao(),
-        firestoreRepo = firestoreRepo,
-        oAuthManager = oAuthManager
-    )
+    private val uploadManager = firestoreRepo?.let {
+        UploadManager(
+            context = appContext,
+            dao = database.dao(),
+            firestoreRepo = it,
+            oAuthManager = oAuthManager
+        )
+    }
 
     private val _banner = MutableStateFlow<BannerMessage?>(null)
     val banner: StateFlow<BannerMessage?> = _banner.asStateFlow()
@@ -108,6 +117,18 @@ class NineLivesViewModel(
     private val _auditSeverityFilter = MutableStateFlow<AuditSeverity?>(null)
     val auditSeverityFilter: StateFlow<AuditSeverity?> = _auditSeverityFilter.asStateFlow()
 
+    private val localGuestProfileFlow = MutableStateFlow<DataState<UserProfileDoc?>>(
+        DataState.Success(
+            UserProfileDoc(
+                id = currentUserId,
+                userId = currentUserId,
+                email = "Guest mode",
+                displayName = "Guest",
+                routingStrategy = guestStore.localRoutingStrategy.name
+            )
+        )
+    )
+
     val isOAuthConfigured: Boolean get() = oAuthManager.isConfigured
 
     private fun <T> kotlinx.coroutines.flow.Flow<T>.toDataState(defaultError: String): StateFlow<DataState<T>> =
@@ -127,22 +148,28 @@ class NineLivesViewModel(
             )
 
     val profileState: StateFlow<DataState<UserProfileDoc?>> =
-        firestoreRepo.observeProfile().toDataState("Failed to load profile.")
+        firestoreRepo?.observeProfile()?.toDataState("Failed to load profile.")
+            ?: localGuestProfileFlow.asStateFlow()
 
     val accountsState: StateFlow<DataState<List<StorageAccountDoc>>> =
-        firestoreRepo.observeAccounts().toDataState("Failed to load connected accounts.")
+        firestoreRepo?.observeAccounts()?.toDataState("Failed to load Drives.")
+            ?: MutableStateFlow<DataState<List<StorageAccountDoc>>>(DataState.Success(emptyList())).asStateFlow()
 
     val foldersState: StateFlow<DataState<List<VirtualFolderDoc>>> =
-        firestoreRepo.observeFolders().toDataState("Failed to load folders.")
+        firestoreRepo?.observeFolders()?.toDataState("Failed to load folders.")
+            ?: MutableStateFlow<DataState<List<VirtualFolderDoc>>>(DataState.Success(emptyList())).asStateFlow()
 
     val filesState: StateFlow<DataState<List<UnifiedFileDoc>>> =
-        firestoreRepo.observeFiles().toDataState("Failed to load virtual files.")
+        firestoreRepo?.observeFiles()?.toDataState("Failed to load files.")
+            ?: MutableStateFlow<DataState<List<UnifiedFileDoc>>>(DataState.Success(emptyList())).asStateFlow()
 
     val uploadsState: StateFlow<DataState<List<UploadSessionDoc>>> =
-        firestoreRepo.observeUploadSessions().toDataState("Failed to load upload sessions.")
+        firestoreRepo?.observeUploadSessions()?.toDataState("Failed to load uploads.")
+            ?: MutableStateFlow<DataState<List<UploadSessionDoc>>>(DataState.Success(emptyList())).asStateFlow()
 
     val auditLogsState: StateFlow<DataState<List<AuditLogDoc>>> =
-        firestoreRepo.observeAuditLogs().toDataState("Failed to load audit logs.")
+        firestoreRepo?.observeAuditLogs()?.toDataState("Failed to load logs.")
+            ?: MutableStateFlow<DataState<List<AuditLogDoc>>>(DataState.Success(emptyList())).asStateFlow()
 
     val poolSummary: StateFlow<StoragePoolSummary> = combine(
         accountsState,
@@ -156,9 +183,20 @@ class NineLivesViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), StoragePoolSummary())
 
     init {
+        if (!isLocalGuest && firestoreRepo != null) {
+            viewModelScope.launch {
+                firestoreRepo.ensureUserProfile().onFailure { err ->
+                    showBanner(err.localizedMessage ?: "Profile init failed.", isError = true)
+                }
+            }
+        }
+    }
+
+    fun syncProfileAfterGoogleLink() {
+        if (firestoreRepo == null) return
         viewModelScope.launch {
             firestoreRepo.ensureUserProfile().onFailure { err ->
-                showBanner(err.localizedMessage ?: "Failed to initialize profile.", isError = true)
+                showBanner(err.localizedMessage ?: "Profile sync failed.", isError = true)
             }
         }
     }
@@ -177,42 +215,79 @@ class NineLivesViewModel(
     fun navigateToFolder(folderId: String?) { _currentFolderId.value = folderId }
     fun setSearchQuery(query: String) { _searchQuery.value = query }
     fun setSelectedCategory(category: FileCategory?) { _selectedCategory.value = category }
-    fun setSelectedAccountFilter(accountId: String?) { _selectedAccountFilterId.value = accountId }
+    fun setSelectedAccountFilter(accountId: String?) {
+        _selectedAccountFilterId.value = accountId
+        val activeFolderId = _currentFolderId.value
+        if (accountId != null && activeFolderId != null) {
+            val folders = (foldersState.value as? DataState.Success)?.data.orEmpty()
+            val folder = folders.firstOrNull { it.id == activeFolderId }
+            if (folder == null || folder.storageAccountId != accountId) {
+                _currentFolderId.value = null
+            }
+        }
+    }
     fun setSortOption(option: FileSortOption) { _sortOption.value = option }
     fun toggleGridView() { _isGridView.value = !_isGridView.value }
     fun setAuditSeverityFilter(severity: AuditSeverity?) { _auditSeverityFilter.value = severity }
 
     // --- Account OAuth & Management ---
     fun startConnectGoogleDrive(reconnectAccountId: String? = null): Intent? {
-        val currentAccounts = (accountsState.value as? DataState.Success)?.data.orEmpty()
-        if (reconnectAccountId == null && currentAccounts.size >= MAX_CONNECTED_ACCOUNTS) {
-            showBanner("Maximum of $MAX_CONNECTED_ACCOUNTS Google Drive accounts reached.", isError = true)
+        if (isLocalGuest || firestoreRepo == null) {
+            showBanner("Connect Google account first.", isError = true)
             return null
         }
-        return oAuthManager.buildAuthorizationIntent(reconnectAccountId)
+        val currentAccounts = (accountsState.value as? DataState.Success)?.data.orEmpty()
+        if (reconnectAccountId == null && currentAccounts.size >= MAX_CONNECTED_ACCOUNTS) {
+            showBanner("Max $MAX_CONNECTED_ACCOUNTS Drives reached.", isError = true)
+            return null
+        }
+        return oAuthManager.buildAuthorizationIntent(reconnectAccountId, userId = currentUserId)
             .onFailure { showBanner(it.localizedMessage ?: "OAuth not configured.", isError = true) }
             .getOrNull()
     }
 
     fun handleOAuthRedirect(uri: Uri) {
+        val repo = firestoreRepo ?: run {
+            showBanner("Connect Google account first.", isError = true)
+            return
+        }
         viewModelScope.launch {
-            showBanner("Completing Google Drive connection...")
+            showBanner("Connecting Drive...")
             val result = oAuthManager.handleRedirectUri(uri)
             result.onSuccess { connected ->
+                if (connected.userId.isNotBlank() && connected.userId != currentUserId) {
+                    showBanner("OAuth session belongs to another user.", isError = true)
+                    return@launch
+                }
                 val existingAccounts = (accountsState.value as? DataState.Success)?.data.orEmpty()
                 val matchByEmail = existingAccounts.firstOrNull {
                     it.googleEmail.equals(connected.email, ignoreCase = true)
                 }
-                val accountId = connected.reconnectAccountId
+
+                // Prevent accidentally overwriting a different account on reconnect
+                val reconnectId = connected.reconnectAccountId
+                if (reconnectId != null) {
+                    val target = existingAccounts.firstOrNull { it.id == reconnectId }
+                    if (target != null && !target.googleEmail.equals(connected.email, ignoreCase = true)) {
+                        showBanner("Wrong account. Pick ${target.googleEmail}.", isError = true)
+                        return@launch
+                    }
+                } else if (matchByEmail == null && existingAccounts.size >= MAX_CONNECTED_ACCOUNTS) {
+                    showBanner("Max $MAX_CONNECTED_ACCOUNTS Drives reached.", isError = true)
+                    return@launch
+                }
+
+                val accountId = reconnectId
                     ?: matchByEmail?.id
                     ?: deterministicDocId("acc", currentUserId, connected.googleAccountKey)
+                val isBrandNew = existingAccounts.none { it.id == accountId }
                 val color = matchByEmail?.accountColor
                     ?: AccountPaletteHex[existingAccounts.size % AccountPaletteHex.size]
 
                 // Save tokens strictly inside encrypted local Android Keystore AES-256-GCM vault
                 vault.saveTokens(accountId, connected.tokens)
 
-                firestoreRepo.upsertConnectedAccount(
+                repo.upsertConnectedAccount(
                     accountId = accountId,
                     googleEmail = connected.email,
                     displayName = connected.displayName,
@@ -220,7 +295,7 @@ class NineLivesViewModel(
                     accountColor = color,
                     makePrimaryIfFirst = true
                 ).onSuccess {
-                    showBanner("Connected ${connected.email}. Verifying quota and starting sync...")
+                    showBanner("Connected ${connected.email}. Syncing...")
                     val tempAccount = StorageAccountDoc(
                         id = accountId,
                         userId = currentUserId,
@@ -232,98 +307,130 @@ class NineLivesViewModel(
                     )
                     syncAccount(tempAccount, forceFull = false)
                 }.onFailure { err ->
-                    showBanner(err.localizedMessage ?: "Failed to save connected account.", isError = true)
+                    if (isBrandNew) vault.removeTokens(accountId)
+                    showBanner(err.localizedMessage ?: "Failed to save Drive.", isError = true)
                 }
             }.onFailure { err ->
-                showBanner(err.localizedMessage ?: "Google Drive connection failed.", isError = true)
+                showBanner(err.localizedMessage ?: "Drive connection failed.", isError = true)
             }
         }
     }
 
     fun syncAccount(account: StorageAccountDoc, forceFull: Boolean = false) {
+        val engine = syncEngine ?: return
         if (account.id in _syncingAccountIds.value) return
         viewModelScope.launch {
             _syncingAccountIds.value = _syncingAccountIds.value + account.id
-            val existingFolders = (foldersState.value as? DataState.Success)?.data.orEmpty()
-            syncEngine.syncAccount(
-                userId = currentUserId,
-                account = account,
-                existingFolders = existingFolders,
-                forceFullSync = forceFull
-            ).onSuccess { summary ->
-                showBanner("Synced ${summary.email} (${summary.mode.lowercase()}): ${summary.filesUpserted} files, ${summary.foldersUpserted} folders.")
-            }.onFailure { err ->
-                showBanner("Sync error (${account.googleEmail}): ${err.localizedMessage}", isError = true)
+            try {
+                val existingFolders = (foldersState.value as? DataState.Success)?.data.orEmpty()
+                engine.syncAccount(
+                    userId = currentUserId,
+                    account = account,
+                    existingFolders = existingFolders,
+                    forceFullSync = forceFull
+                ).onSuccess { summary ->
+                    showBanner("Synced ${summary.email}: ${summary.filesUpserted} files, ${summary.foldersUpserted} folders.")
+                }.onFailure { err ->
+                    showBanner("Sync error: ${err.localizedMessage ?: "Failed"}", isError = true)
+                }
+            } finally {
+                _syncingAccountIds.value = _syncingAccountIds.value - account.id
             }
-            _syncingAccountIds.value = _syncingAccountIds.value - account.id
         }
     }
 
     fun syncAllAccounts() {
+        val engine = syncEngine ?: return
+        if (_isSyncingAll.value) return
         val accounts = (accountsState.value as? DataState.Success)?.data.orEmpty()
             .filter { it.accountStatus != AccountStatus.DISCONNECTED }
         if (accounts.isEmpty()) {
-            showBanner("No connected active accounts to sync.", isError = true)
+            showBanner("No active Drives to sync.", isError = true)
             return
         }
         viewModelScope.launch {
             _isSyncingAll.value = true
-            val existingFolders = (foldersState.value as? DataState.Success)?.data.orEmpty()
-            var ok = 0
-            var fail = 0
-            for (account in accounts) {
-                _syncingAccountIds.value = _syncingAccountIds.value + account.id
-                val res = syncEngine.syncAccount(currentUserId, account, existingFolders)
-                if (res.isSuccess) ok++ else fail++
-                _syncingAccountIds.value = _syncingAccountIds.value - account.id
+            try {
+                var ok = 0
+                var fail = 0
+                for (account in accounts) {
+                    if (account.id in _syncingAccountIds.value) continue
+                    _syncingAccountIds.value = _syncingAccountIds.value + account.id
+                    try {
+                        val existingFolders = (foldersState.value as? DataState.Success)?.data.orEmpty()
+                        val res = engine.syncAccount(currentUserId, account, existingFolders)
+                        if (res.isSuccess) ok++ else fail++
+                    } finally {
+                        _syncingAccountIds.value = _syncingAccountIds.value - account.id
+                    }
+                }
+                showBanner(
+                    text = "Synced $ok" + if (fail > 0) ", $fail failed." else ".",
+                    isError = fail > 0 && ok == 0
+                )
+            } finally {
+                _isSyncingAll.value = false
             }
-            _isSyncingAll.value = false
-            showBanner(
-                text = "Sync complete: $ok succeeded" + if (fail > 0) ", $fail failed." else ".",
-                isError = fail > 0 && ok == 0
-            )
         }
     }
 
     fun refreshQuota(account: StorageAccountDoc) {
+        val engine = syncEngine ?: return
         viewModelScope.launch {
-            syncEngine.refreshQuota(account)
-                .onSuccess { showBanner("Quota verified for ${account.googleEmail}.") }
+            engine.refreshQuota(account)
+                .onSuccess { showBanner("Quota verified.") }
                 .onFailure { err -> showBanner(err.localizedMessage ?: "Quota refresh failed.", isError = true) }
         }
     }
 
     fun setPrimaryAccount(accountId: String?) {
+        val repo = firestoreRepo ?: return
         viewModelScope.launch {
-            firestoreRepo.setPrimaryAccount(accountId)
-                .onSuccess { showBanner(if (accountId != null) "Primary storage account updated." else "Primary account cleared.") }
-                .onFailure { err -> showBanner(err.localizedMessage ?: "Failed to update primary account.", isError = true) }
+            repo.setPrimaryAccount(accountId)
+                .onSuccess { showBanner(if (accountId != null) "Primary Drive set." else "Primary cleared.") }
+                .onFailure { err -> showBanner(err.localizedMessage ?: "Failed to update primary.", isError = true) }
         }
     }
 
     fun disconnectAccount(account: StorageAccountDoc) {
+        val repo = firestoreRepo ?: return
         viewModelScope.launch {
             oAuthManager.revokeAndClear(account.id)
-            firestoreRepo.disconnectAccountPreservingMetadata(account.id, account.googleEmail)
-                .onSuccess { showBanner("Disconnected ${account.googleEmail}. File metadata was preserved.") }
+            repo.disconnectAccountPreservingMetadata(account.id, account.googleEmail)
+                .onSuccess { showBanner("Disconnected ${account.googleEmail}.") }
                 .onFailure { err -> showBanner(err.localizedMessage ?: "Disconnect failed.", isError = true) }
         }
     }
 
     // --- Settings & Audit ---
     fun updateRoutingStrategy(strategy: RoutingStrategy) {
+        if (isLocalGuest || firestoreRepo == null) {
+            guestStore.localRoutingStrategy = strategy
+            localGuestProfileFlow.value = DataState.Success(
+                UserProfileDoc(
+                    id = currentUserId,
+                    userId = currentUserId,
+                    email = "Guest mode",
+                    displayName = "Guest",
+                    routingStrategy = strategy.name
+                )
+            )
+            showBanner("Routing: ${strategy.label}.")
+            return
+        }
         viewModelScope.launch {
             firestoreRepo.updateRoutingStrategy(strategy)
-                .onSuccess { showBanner("Routing strategy set to ${strategy.label}.") }
-                .onFailure { err -> showBanner(err.localizedMessage ?: "Failed to update strategy.", isError = true) }
+                .onSuccess { showBanner("Routing: ${strategy.label}.") }
+                .onFailure { err -> showBanner(err.localizedMessage ?: "Update failed.", isError = true) }
         }
     }
 
     fun clearAuditLogs() {
+        val repo = firestoreRepo ?: return
         viewModelScope.launch {
-            firestoreRepo.clearAllAuditLogs()
-                .onSuccess { showBanner("Audit log cleared.") }
-                .onFailure { err -> showBanner(err.localizedMessage ?: "Failed to clear audit log.", isError = true) }
+            repo.clearAllAuditLogs()
+                .onSuccess { showBanner("Logs cleared.") }
+                .onFailure { err -> showBanner(err.localizedMessage ?: "Clear failed.", isError = true) }
         }
     }
 
@@ -333,6 +440,10 @@ class NineLivesViewModel(
         manualAccountId: String?,
         targetFolderId: String?
     ) {
+        val manager = uploadManager ?: run {
+            showBanner("Connect Google account first.", isError = true)
+            return
+        }
         val accounts = (accountsState.value as? DataState.Success)?.data.orEmpty()
         val folders = (foldersState.value as? DataState.Success)?.data.orEmpty()
         val profile = (profileState.value as? DataState.Success)?.data
@@ -341,7 +452,7 @@ class NineLivesViewModel(
         val effectiveAccountId = manualAccountId ?: targetFolder?.storageAccountId
 
         for (uri in uris) {
-            uploadManager.enqueueUpload(
+            manager.enqueueUpload(
                 scope = viewModelScope,
                 userId = currentUserId,
                 contentUri = uri,
@@ -359,18 +470,72 @@ class NineLivesViewModel(
     }
 
     fun retryUpload(session: UploadSessionDoc) {
-        val email = session.targetAccountEmail ?: "Google Drive"
-        uploadManager.retryUpload(viewModelScope, session.id, email)
+        val manager = uploadManager ?: return
+        val accounts = (accountsState.value as? DataState.Success)?.data.orEmpty()
+        val folders = (foldersState.value as? DataState.Success)?.data.orEmpty()
+        val email = session.targetAccountEmail
+            ?: accounts.firstOrNull { it.id == session.targetAccountId }?.googleEmail
+            ?: "Google Drive"
+        val folderPath = session.targetFolderId?.let { id ->
+            folders.firstOrNull { it.id == id }?.virtualPath
+        } ?: "/"
+        manager.retryUpload(viewModelScope, session.id, email, folderPath)
     }
 
-    fun pauseUpload(sessionId: String) = uploadManager.pauseUpload(viewModelScope, sessionId)
-    fun cancelUpload(sessionId: String) = uploadManager.cancelUpload(viewModelScope, sessionId)
+    fun pauseUpload(sessionId: String) { uploadManager?.pauseUpload(viewModelScope, sessionId) }
+    fun cancelUpload(sessionId: String) { uploadManager?.cancelUpload(viewModelScope, sessionId) }
+
+    // --- Safe Drive Call Helper ---
+    private suspend fun <T> executeDriveCall(
+        accountId: String,
+        actionLabel: String,
+        block: suspend (bearer: String) -> Response<T>
+    ): Response<T>? {
+        val token = oAuthManager.getValidAccessToken(accountId).getOrElse { err ->
+            if (err is GoogleOAuthManager.ReauthRequiredException) {
+                firestoreRepo?.updateAccountStatus(accountId, AccountStatus.NEEDS_REAUTH, errorMessage = err.message)
+            }
+            withContext(Dispatchers.Main) {
+                showBanner(err.localizedMessage ?: "Auth required.", isError = true)
+            }
+            return null
+        }
+        val resp = try {
+            block("Bearer $token")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                showBanner(e.localizedMessage ?: "$actionLabel failed (network).", isError = true)
+            }
+            return null
+        }
+        if (resp.code() == 401) {
+            firestoreRepo?.updateAccountStatus(accountId, AccountStatus.NEEDS_REAUTH, errorMessage = "Reconnect this Drive.")
+            withContext(Dispatchers.Main) {
+                showBanner("Drive auth expired. Reconnect.", isError = true)
+            }
+            return null
+        }
+        if (resp.code() == 429) {
+            firestoreRepo?.updateAccountStatus(accountId, AccountStatus.RATE_LIMITED, errorMessage = "Rate limited (429).")
+            withContext(Dispatchers.Main) {
+                showBanner("Rate limited. Try shortly.", isError = true)
+            }
+            return null
+        }
+        return resp
+    }
 
     // --- Folders & File Mutations (Real Google Drive API v3 + Firestore sync) ---
     fun createFolder(name: String, targetAccountId: String?, parentFolderId: String?) {
+        val repo = firestoreRepo ?: run {
+            showBanner("Connect Google account first.", isError = true)
+            return
+        }
         val cleanName = name.trim()
         if (cleanName.isEmpty()) {
-            showBanner("Folder name cannot be empty.", isError = true)
+            showBanner("Name required.", isError = true)
             return
         }
         viewModelScope.launch {
@@ -381,27 +546,25 @@ class NineLivesViewModel(
                 ?: targetAccountId
                 ?: accounts.firstOrNull { it.accountStatus == AccountStatus.READY }?.id
                 ?: run {
-                    showBanner("Connect a ready Google Drive account before creating folders.", isError = true)
+                    showBanner("Connect a ready Drive first.", isError = true)
                     return@launch
                 }
-            val token = oAuthManager.getValidAccessToken(resolvedAccountId).getOrElse {
-                showBanner(it.localizedMessage ?: "Account authorization required.", isError = true)
-                return@launch
-            }
             val parents = parentFolder?.providerFolderId?.let { listOf(it) }
-            val resp = NetworkClient.driveApi.createFolder(
-                bearer = "Bearer $token",
-                body = DriveCreateFolderRequest(name = cleanName, parents = parents)
-            )
+            val resp = executeDriveCall(resolvedAccountId, "Create folder") { bearer ->
+                NetworkClient.driveApi.createFolder(
+                    bearer = bearer,
+                    body = DriveCreateFolderRequest(name = cleanName, parents = parents)
+                )
+            } ?: return@launch
             val created = resp.body()
             if (!resp.isSuccessful || created?.id.isNullOrBlank()) {
-                showBanner("Drive folder creation failed (HTTP ${resp.code()}).", isError = true)
+                showBanner("Create failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
             val parentPath = parentFolder?.virtualPath?.trimEnd('/') ?: ""
             val vPath = "$parentPath/$cleanName"
             val docId = deterministicDocId("fld", resolvedAccountId, created.id)
-            firestoreRepo.upsertFoldersBatch(
+            repo.upsertFoldersBatch(
                 listOf(
                     VirtualFolderDoc(
                         id = docId,
@@ -416,214 +579,265 @@ class NineLivesViewModel(
                     )
                 )
             ).onSuccess {
-                firestoreRepo.logAudit("FOLDER_CREATED", AuditSeverity.INFO, "Created folder '$cleanName'.", accountId = resolvedAccountId)
-                showBanner("Created folder '$cleanName'.")
+                repo.logAudit("FOLDER_CREATED", AuditSeverity.INFO, "Created folder '$cleanName'.", accountId = resolvedAccountId)
+                showBanner("Created '$cleanName'.")
             }.onFailure {
-                showBanner(it.localizedMessage ?: "Failed to save folder metadata.", isError = true)
+                showBanner(it.localizedMessage ?: "Failed to save folder.", isError = true)
             }
         }
     }
 
     fun renameFile(file: UnifiedFileDoc, newName: String) {
+        val repo = firestoreRepo ?: return
         val clean = newName.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty() || clean == file.name) return
         viewModelScope.launch {
-            val token = oAuthManager.getValidAccessToken(file.storageAccountId).getOrElse {
-                showBanner(it.localizedMessage ?: "Account authorization required.", isError = true)
-                return@launch
-            }
-            val resp = NetworkClient.driveApi.updateFile(
-                bearer = "Bearer $token",
-                fileId = file.providerFileId,
-                body = DriveUpdateFileRequest(name = clean)
-            )
+            val resp = executeDriveCall(file.storageAccountId, "Rename") { bearer ->
+                NetworkClient.driveApi.updateFile(
+                    bearer = bearer,
+                    fileId = file.providerFileId,
+                    body = DriveUpdateFileRequest(name = clean)
+                )
+            } ?: return@launch
             if (!resp.isSuccessful) {
-                showBanner("Rename failed on Google Drive (HTTP ${resp.code()}).", isError = true)
+                showBanner("Rename failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
             val parentPath = file.virtualPath.substringBeforeLast("/", "")
             val updatedPath = if (parentPath.isEmpty()) "/$clean" else "$parentPath/$clean"
-            firestoreRepo.updateFileMetadata(file.id, name = clean, virtualPath = updatedPath)
+            repo.updateFileMetadata(file.id, name = clean, virtualPath = updatedPath)
                 .onSuccess {
-                    firestoreRepo.logAudit("FILE_RENAMED", AuditSeverity.INFO, "Renamed '${file.name}' to '$clean'.", file.storageAccountId, file.id)
-                    showBanner("Renamed to '$clean'.")
+                    repo.logAudit("FILE_RENAMED", AuditSeverity.INFO, "Renamed '${file.name}' -> '$clean'.", file.storageAccountId, file.id)
+                    showBanner("Renamed.")
+                }
+                .onFailure {
+                    showBanner(it.localizedMessage ?: "Metadata update failed.", isError = true)
                 }
         }
     }
 
     fun renameFolder(folder: VirtualFolderDoc, newName: String) {
+        val repo = firestoreRepo ?: return
         val clean = newName.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty() || clean == folder.name) return
         viewModelScope.launch {
-            val token = oAuthManager.getValidAccessToken(folder.storageAccountId).getOrElse {
-                showBanner(it.localizedMessage ?: "Account authorization required.", isError = true)
-                return@launch
-            }
-            val resp = NetworkClient.driveApi.updateFile(
-                bearer = "Bearer $token",
-                fileId = folder.providerFolderId,
-                body = DriveUpdateFileRequest(name = clean)
-            )
+            val resp = executeDriveCall(folder.storageAccountId, "Rename folder") { bearer ->
+                NetworkClient.driveApi.updateFile(
+                    bearer = bearer,
+                    fileId = folder.providerFolderId,
+                    body = DriveUpdateFileRequest(name = clean)
+                )
+            } ?: return@launch
             if (!resp.isSuccessful) {
-                showBanner("Folder rename failed (HTTP ${resp.code()}).", isError = true)
+                showBanner("Rename failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
-            val allFolders = (foldersState.value as? DataState.Success)?.data.orEmpty()
-                .map { if (it.id == folder.id) it.copy(name = clean) else it }
-            val paths = VirtualPathReconstructor.buildFolderPaths(allFolders.filter { it.storageAccountId == folder.storageAccountId })
-            val newPath = paths[folder.providerFolderId] ?: "/$clean"
-            firestoreRepo.updateFolderMetadata(folder.id, name = clean, virtualPath = newPath)
+            val accountFolders = (foldersState.value as? DataState.Success)?.data.orEmpty()
+                .filter { it.storageAccountId == folder.storageAccountId }
+            val oldPaths = VirtualPathReconstructor.buildFolderPaths(accountFolders)
+            val updatedFolders = accountFolders.map { if (it.id == folder.id) it.copy(name = clean) else it }
+            val newPaths = VirtualPathReconstructor.buildFolderPaths(updatedFolders)
+            val newPath = newPaths[folder.providerFolderId] ?: "/$clean"
+
+            repo.updateFolderMetadata(folder.id, name = clean, virtualPath = newPath)
                 .onSuccess {
-                    firestoreRepo.logAudit("FOLDER_RENAMED", AuditSeverity.INFO, "Renamed folder '${folder.name}' to '$clean'.", folder.storageAccountId)
-                    showBanner("Renamed folder to '$clean'.")
+                    // Cascade updated virtual paths to descendants and files inside this folder
+                    val descendantFolderUpdates = updatedFolders
+                        .filter { it.id != folder.id && oldPaths[it.providerFolderId] != newPaths[it.providerFolderId] }
+                        .associate { it.id to (newPaths[it.providerFolderId] ?: "/${it.name}") }
+                    val accountFiles = (filesState.value as? DataState.Success)?.data.orEmpty()
+                        .filter { it.storageAccountId == folder.storageAccountId }
+                    val fileUpdates = mutableMapOf<String, String>()
+                    for (f in accountFiles) {
+                        val updatedFilePath = VirtualPathReconstructor.buildFilePath(f.name, f.providerParentId, newPaths)
+                        if (updatedFilePath != f.virtualPath && f.providerParentId != null &&
+                            oldPaths[f.providerParentId] != newPaths[f.providerParentId]
+                        ) {
+                            fileUpdates[f.id] = updatedFilePath
+                        }
+                    }
+                    repo.updateVirtualPathsBatch(descendantFolderUpdates, fileUpdates)
+                    repo.logAudit("FOLDER_RENAMED", AuditSeverity.INFO, "Renamed folder '${folder.name}' -> '$clean'.", folder.storageAccountId)
+                    showBanner("Renamed.")
+                }
+                .onFailure {
+                    showBanner(it.localizedMessage ?: "Metadata update failed.", isError = true)
                 }
         }
     }
 
     fun moveFileToFolder(file: UnifiedFileDoc, targetFolder: VirtualFolderDoc?) {
+        val repo = firestoreRepo ?: return
+        if (targetFolder?.id == file.folderId) return
         if (targetFolder != null && targetFolder.storageAccountId != file.storageAccountId) {
-            showBanner("Cross-account move requires downloading and re-uploading. Select a folder in the same Google Drive account.", isError = true)
+            showBanner("Pick a folder on the same Drive.", isError = true)
             return
         }
         viewModelScope.launch {
-            val token = oAuthManager.getValidAccessToken(file.storageAccountId).getOrElse {
-                showBanner(it.localizedMessage ?: "Account authorization required.", isError = true)
-                return@launch
-            }
-            val resp = NetworkClient.driveApi.updateFile(
-                bearer = "Bearer $token",
-                fileId = file.providerFileId,
-                body = DriveUpdateFileRequest(),
-                addParents = targetFolder?.providerFolderId,
-                removeParents = file.providerParentId
-            )
+            val addParent = targetFolder?.providerFolderId ?: if (!file.providerParentId.isNullOrBlank()) "root" else null
+            val removeParent = file.providerParentId?.takeIf { it.isNotBlank() && it != addParent }
+            val resp = executeDriveCall(file.storageAccountId, "Move") { bearer ->
+                NetworkClient.driveApi.updateFile(
+                    bearer = bearer,
+                    fileId = file.providerFileId,
+                    body = DriveUpdateFileRequest(),
+                    addParents = addParent,
+                    removeParents = removeParent
+                )
+            } ?: return@launch
             if (!resp.isSuccessful) {
-                showBanner("Move failed on Google Drive (HTTP ${resp.code()}).", isError = true)
+                showBanner("Move failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
             val newPath = if (targetFolder == null) "/${file.name}" else "${targetFolder.virtualPath.trimEnd('/')}/${file.name}"
-            firestoreRepo.updateFileMetadata(
+            repo.updateFileMetadata(
                 fileId = file.id,
                 folderId = targetFolder?.id,
                 providerParentId = targetFolder?.providerFolderId,
                 updateParent = true,
                 virtualPath = newPath
             ).onSuccess {
-                firestoreRepo.logAudit("FILE_MOVED", AuditSeverity.INFO, "Moved '${file.name}' to ${newPath}.", file.storageAccountId, file.id)
-                showBanner("Moved '${file.name}'.")
+                repo.logAudit("FILE_MOVED", AuditSeverity.INFO, "Moved '${file.name}' -> $newPath.", file.storageAccountId, file.id)
+                showBanner("Moved.")
+            }.onFailure {
+                showBanner(it.localizedMessage ?: "Metadata update failed.", isError = true)
             }
         }
     }
 
     fun setFileTrashed(file: UnifiedFileDoc, trashed: Boolean) {
+        val repo = firestoreRepo ?: return
         viewModelScope.launch {
-            val token = oAuthManager.getValidAccessToken(file.storageAccountId).getOrElse {
-                showBanner(it.localizedMessage ?: "Account authorization required.", isError = true)
-                return@launch
-            }
-            val resp = NetworkClient.driveApi.updateFile(
-                bearer = "Bearer $token",
-                fileId = file.providerFileId,
-                body = DriveUpdateFileRequest(trashed = trashed)
-            )
+            val resp = executeDriveCall(file.storageAccountId, "Trash update") { bearer ->
+                NetworkClient.driveApi.updateFile(
+                    bearer = bearer,
+                    fileId = file.providerFileId,
+                    body = DriveUpdateFileRequest(trashed = trashed)
+                )
+            } ?: return@launch
             if (!resp.isSuccessful) {
-                showBanner("Drive update failed (HTTP ${resp.code()}).", isError = true)
+                showBanner("Update failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
-            firestoreRepo.updateFileMetadata(file.id, trashed = trashed)
+            repo.updateFileMetadata(file.id, trashed = trashed)
                 .onSuccess {
                     val action = if (trashed) "FILE_TRASHED" else "FILE_RESTORED"
-                    val msg = if (trashed) "Moved '${file.name}' to Trash." else "Restored '${file.name}'."
-                    firestoreRepo.logAudit(action, AuditSeverity.INFO, msg, file.storageAccountId, file.id)
+                    val msg = if (trashed) "Moved to Trash." else "Restored."
+                    repo.logAudit(action, AuditSeverity.INFO, "$msg '${file.name}'", file.storageAccountId, file.id)
                     showBanner(msg)
+                }
+                .onFailure {
+                    showBanner(it.localizedMessage ?: "Metadata update failed.", isError = true)
                 }
         }
     }
 
     fun setFolderTrashed(folder: VirtualFolderDoc, trashed: Boolean) {
+        val repo = firestoreRepo ?: return
         viewModelScope.launch {
-            val token = oAuthManager.getValidAccessToken(folder.storageAccountId).getOrElse {
-                showBanner(it.localizedMessage ?: "Account authorization required.", isError = true)
-                return@launch
-            }
-            val resp = NetworkClient.driveApi.updateFile(
-                bearer = "Bearer $token",
-                fileId = folder.providerFolderId,
-                body = DriveUpdateFileRequest(trashed = trashed)
-            )
+            val resp = executeDriveCall(folder.storageAccountId, "Folder update") { bearer ->
+                NetworkClient.driveApi.updateFile(
+                    bearer = bearer,
+                    fileId = folder.providerFolderId,
+                    body = DriveUpdateFileRequest(trashed = trashed)
+                )
+            } ?: return@launch
             if (!resp.isSuccessful) {
-                showBanner("Drive folder update failed (HTTP ${resp.code()}).", isError = true)
+                showBanner("Update failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
-            firestoreRepo.updateFolderMetadata(folder.id, trashed = trashed)
+            repo.updateFolderMetadata(folder.id, trashed = trashed)
                 .onSuccess {
-                    showBanner(if (trashed) "Moved folder '${folder.name}' to Trash." else "Restored folder '${folder.name}'.")
+                    if (trashed && _currentFolderId.value == folder.id) {
+                        _currentFolderId.value = folder.parentFolderId
+                    }
+                    showBanner(if (trashed) "Moved to Trash." else "Restored.")
+                }
+                .onFailure {
+                    showBanner(it.localizedMessage ?: "Metadata update failed.", isError = true)
                 }
         }
     }
 
     fun permanentlyDeleteFile(file: UnifiedFileDoc) {
+        val repo = firestoreRepo ?: return
         viewModelScope.launch {
-            val token = oAuthManager.getValidAccessToken(file.storageAccountId).getOrElse {
-                showBanner(it.localizedMessage ?: "Account authorization required.", isError = true)
-                return@launch
-            }
-            val resp = NetworkClient.driveApi.deleteFilePermanently("Bearer $token", file.providerFileId)
+            val resp = executeDriveCall(file.storageAccountId, "Delete") { bearer ->
+                NetworkClient.driveApi.deleteFilePermanently(bearer, file.providerFileId)
+            } ?: return@launch
             if (!resp.isSuccessful && resp.code() != 404) {
-                showBanner("Permanent delete failed on Google Drive (HTTP ${resp.code()}).", isError = true)
+                showBanner("Delete failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
-            firestoreRepo.deleteFileDoc(file.id)
+            repo.deleteFileDoc(file.id)
                 .onSuccess {
-                    firestoreRepo.logAudit("FILE_DELETED_PERMANENT", AuditSeverity.WARNING, "Permanently deleted '${file.name}'.", file.storageAccountId, file.id)
-                    showBanner("Permanently deleted '${file.name}'.")
+                    repo.logAudit("FILE_DELETED_PERMANENT", AuditSeverity.WARNING, "Deleted '${file.name}'.", file.storageAccountId, file.id)
+                    showBanner("Deleted.")
+                }
+                .onFailure {
+                    showBanner(it.localizedMessage ?: "Metadata delete failed.", isError = true)
                 }
         }
     }
 
     fun permanentlyDeleteFolder(folder: VirtualFolderDoc) {
+        val repo = firestoreRepo ?: return
         viewModelScope.launch {
-            val token = oAuthManager.getValidAccessToken(folder.storageAccountId).getOrElse {
-                showBanner(it.localizedMessage ?: "Account authorization required.", isError = true)
-                return@launch
-            }
-            val resp = NetworkClient.driveApi.deleteFilePermanently("Bearer $token", folder.providerFolderId)
+            val resp = executeDriveCall(folder.storageAccountId, "Delete folder") { bearer ->
+                NetworkClient.driveApi.deleteFilePermanently(bearer, folder.providerFolderId)
+            } ?: return@launch
             if (!resp.isSuccessful && resp.code() != 404) {
-                showBanner("Permanent folder delete failed (HTTP ${resp.code()}).", isError = true)
+                showBanner("Delete failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
-            firestoreRepo.deleteFolderDoc(folder.id)
+            repo.deleteFolderDoc(folder.id)
                 .onSuccess {
-                    firestoreRepo.logAudit("FOLDER_DELETED_PERMANENT", AuditSeverity.WARNING, "Permanently deleted folder '${folder.name}'.", folder.storageAccountId)
-                    showBanner("Permanently deleted folder '${folder.name}'.")
+                    if (_currentFolderId.value == folder.id) _currentFolderId.value = null
+                    repo.logAudit("FOLDER_DELETED_PERMANENT", AuditSeverity.WARNING, "Deleted folder '${folder.name}'.", folder.storageAccountId)
+                    showBanner("Deleted.")
+                }
+                .onFailure {
+                    showBanner(it.localizedMessage ?: "Metadata delete failed.", isError = true)
                 }
         }
     }
 
     fun downloadFileToUri(file: UnifiedFileDoc, destinationUri: Uri) {
+        val repo = firestoreRepo
+        if (file.mimeType == DRIVE_FOLDER_MIME ||
+            file.mimeType == "application/vnd.google-apps.form" ||
+            file.mimeType == "application/vnd.google-apps.map" ||
+            file.mimeType == "application/vnd.google-apps.shortcut" ||
+            file.mimeType == "application/vnd.google-apps.site"
+        ) {
+            showBanner("This item cannot be downloaded.", isError = true)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            val token = oAuthManager.getValidAccessToken(file.storageAccountId).getOrElse {
-                withContext(Dispatchers.Main) { showBanner(it.localizedMessage ?: "Authorization required.", isError = true) }
-                return@launch
-            }
-            val resp = if (file.mimeType.startsWith("application/vnd.google-apps.")) {
-                NetworkClient.driveApi.exportGoogleDoc("Bearer $token", file.providerFileId, "application/pdf")
-            } else {
-                NetworkClient.driveApi.downloadFile("Bearer $token", file.providerFileId)
-            }
+            val resp = executeDriveCall(file.storageAccountId, "Download") { bearer ->
+                if (file.mimeType.startsWith("application/vnd.google-apps.")) {
+                    NetworkClient.driveApi.exportGoogleDoc(bearer, file.providerFileId, "application/pdf")
+                } else {
+                    NetworkClient.driveApi.downloadFile(bearer, file.providerFileId)
+                }
+            } ?: return@launch
             if (!resp.isSuccessful) {
                 withContext(Dispatchers.Main) { showBanner("Download failed (HTTP ${resp.code()}).", isError = true) }
                 return@launch
             }
             try {
-                val body = resp.body() ?: throw IllegalStateException("Empty file stream.")
-                appContext.contentResolver.openOutputStream(destinationUri)?.use { out ->
-                    body.byteStream().use { input -> input.copyTo(out) }
-                } ?: throw IllegalStateException("Could not open destination file.")
-                firestoreRepo.logAudit("FILE_DOWNLOADED", AuditSeverity.INFO, "Downloaded '${file.name}'.", file.storageAccountId, file.id)
-                withContext(Dispatchers.Main) { showBanner("Saved '${file.name}'.") }
+                val body = resp.body() ?: throw IllegalStateException("Empty stream.")
+                body.use { responseBody ->
+                    appContext.contentResolver.openOutputStream(destinationUri)?.use { out ->
+                        responseBody.byteStream().use { input -> input.copyTo(out) }
+                    } ?: throw IllegalStateException("Cannot write destination.")
+                }
+                repo?.logAudit("FILE_DOWNLOADED", AuditSeverity.INFO, "Saved '${file.name}'.", file.storageAccountId, file.id)
+                withContext(Dispatchers.Main) { showBanner("Saved.") }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { showBanner(e.localizedMessage ?: "Failed to save file.", isError = true) }
+                withContext(Dispatchers.Main) { showBanner(e.localizedMessage ?: "Save failed.", isError = true) }
             }
         }
     }

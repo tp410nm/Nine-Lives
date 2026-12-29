@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
@@ -53,8 +52,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -65,6 +64,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.StorageAccountDoc
 import com.example.data.model.UnifiedFileDoc
 import com.example.data.model.VirtualFolderDoc
+import com.example.ui.auth.onGoogleSignInClicked
 import com.example.ui.auth.signOutFromNineLives
 import com.example.ui.components.AccountAvatar
 import com.example.ui.components.ConfirmTrashDialog
@@ -102,8 +102,11 @@ enum class NineLivesTab(
 @Composable
 fun NineLivesApp(
     viewModel: NineLivesViewModel,
+    isGuest: Boolean,
+    isLocalGuest: Boolean,
     pendingOAuthUri: Uri?,
     onOAuthUriConsumed: () -> Unit,
+    onGoogleConnected: () -> Unit,
     onSignOutComplete: () -> Unit
 ) {
     val context = LocalContext.current
@@ -136,14 +139,18 @@ fun NineLivesApp(
     val auditLogs = (auditLogsState as? DataState.Success)?.data.orEmpty()
     val activeUploadsCount = remember(uploads) { uploads.count { !it.uploadStatus.isTerminal } }
 
-    var selectedTab by remember { mutableStateOf(NineLivesTab.OVERVIEW) }
-    var showRecentOverlay by remember { mutableStateOf(false) }
+    var selectedTabName by rememberSaveable { mutableStateOf(NineLivesTab.OVERVIEW.name) }
+    val selectedTab = remember(selectedTabName) {
+        NineLivesTab.entries.firstOrNull { it.name == selectedTabName } ?: NineLivesTab.OVERVIEW
+    }
+    var showRecentOverlay by rememberSaveable { mutableStateOf(false) }
     var showUploadSheet by remember { mutableStateOf(false) }
     var showUploadDestDialog by remember { mutableStateOf(false) }
-    var pendingManualUploadAccountId by remember { mutableStateOf<String?>(null) }
+    var pendingManualUploadAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var showProfileSheet by remember { mutableStateOf(false) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
-    var selectedFileForInfo by remember { mutableStateOf<UnifiedFileDoc?>(null) }
+    var isConnectingGoogle by remember { mutableStateOf(false) }
+    var selectedFileIdForInfo by rememberSaveable { mutableStateOf<String?>(null) }
     var fileToRename by remember { mutableStateOf<UnifiedFileDoc?>(null) }
     var fileToMove by remember { mutableStateOf<UnifiedFileDoc?>(null) }
     var fileToTrash by remember { mutableStateOf<UnifiedFileDoc?>(null) }
@@ -152,13 +159,62 @@ fun NineLivesApp(
     var permanentDeleteFile by remember { mutableStateOf<UnifiedFileDoc?>(null) }
     var permanentDeleteFolder by remember { mutableStateOf<VirtualFolderDoc?>(null) }
     var accountToDisconnect by remember { mutableStateOf<StorageAccountDoc?>(null) }
-    var pendingDownloadFile by remember { mutableStateOf<UnifiedFileDoc?>(null) }
+    var pendingDownloadFileId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val selectedFileForInfo = remember(selectedFileIdForInfo, files) {
+        selectedFileIdForInfo?.let { id -> files.firstOrNull { it.id == id && !it.trashed } }
+    }
+
+    // Reset stale folder selection if deleted/trashed externally
+    LaunchedEffect(foldersState, currentFolderId) {
+        if (foldersState is DataState.Success && currentFolderId != null) {
+            val active = (foldersState as DataState.Success<List<VirtualFolderDoc>>).data
+            if (active.none { it.id == currentFolderId && !it.trashed }) {
+                viewModel.navigateToFolder(null)
+            }
+        }
+    }
+
+    // Reset stale account filter if account disappears
+    LaunchedEffect(accountsState, selectedAccountFilterId) {
+        if (accountsState is DataState.Success && selectedAccountFilterId != null) {
+            val list = (accountsState as DataState.Success<List<StorageAccountDoc>>).data
+            if (list.none { it.id == selectedAccountFilterId }) {
+                viewModel.setSelectedAccountFilter(null)
+            }
+        }
+    }
 
     // Forward incoming OAuth PKCE redirect URIs cleanly
     LaunchedEffect(pendingOAuthUri) {
         if (pendingOAuthUri != null) {
             viewModel.handleOAuthRedirect(pendingOAuthUri)
             onOAuthUriConsumed()
+        }
+    }
+
+    val connectGoogleAccount: () -> Unit = {
+        if (!isConnectingGoogle) {
+            isConnectingGoogle = true
+            onGoogleSignInClicked(
+                context = context,
+                credentialManager = credentialManager,
+                linkExistingAnonymous = isGuest && !isLocalGuest,
+                onAuthSuccess = { linked ->
+                    isConnectingGoogle = false
+                    showProfileSheet = false
+                    onGoogleConnected()
+                    viewModel.showBanner(if (linked) "Google linked." else "Signed in with Google.")
+                },
+                onAuthError = { msg ->
+                    isConnectingGoogle = false
+                    viewModel.showBanner(msg, isError = true)
+                },
+                scope = scope,
+                onAuthCancelled = {
+                    isConnectingGoogle = false
+                }
+            )
         }
     }
 
@@ -181,11 +237,11 @@ fun NineLivesApp(
     val downloadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
     ) { destUri ->
-        val file = pendingDownloadFile
+        val file = pendingDownloadFileId?.let { id -> files.firstOrNull { it.id == id } }
         if (destUri != null && file != null) {
             viewModel.downloadFileToUri(file, destUri)
         }
-        pendingDownloadFile = null
+        pendingDownloadFileId = null
     }
 
     // Back handler for nested Explorer folders & secondary views
@@ -196,7 +252,7 @@ fun NineLivesApp(
                 val parent = folders.firstOrNull { it.id == currentFolderId }?.parentFolderId
                 viewModel.navigateToFolder(parent)
             }
-            selectedTab != NineLivesTab.OVERVIEW -> selectedTab = NineLivesTab.OVERVIEW
+            selectedTab != NineLivesTab.OVERVIEW -> selectedTabName = NineLivesTab.OVERVIEW.name
         }
     }
 
@@ -205,8 +261,8 @@ fun NineLivesApp(
         if (intent != null) {
             try {
                 context.startActivity(intent)
-            } catch (e: Exception) {
-                viewModel.showBanner("No browser available to complete Google OAuth.", isError = true)
+            } catch (_: Exception) {
+                viewModel.showBanner("No browser found.", isError = true)
             }
         }
     }
@@ -229,7 +285,7 @@ fun NineLivesApp(
                         ) {
                             Icon(
                                 if (showRecentOverlay) Icons.Filled.History else Icons.Outlined.History,
-                                contentDescription = "Recent files",
+                                contentDescription = "Recent",
                                 tint = if (showRecentOverlay) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -244,7 +300,7 @@ fun NineLivesApp(
                                     }
                                 }
                             ) {
-                                Icon(Icons.Outlined.CloudUpload, contentDescription = "Upload manager")
+                                Icon(Icons.Outlined.CloudUpload, contentDescription = "Uploads")
                             }
                         }
                         IconButton(
@@ -252,9 +308,9 @@ fun NineLivesApp(
                             modifier = Modifier.testTag("top_profile_button")
                         ) {
                             AccountAvatar(
-                                displayName = profile?.displayName ?: "User",
-                                avatarUrl = profile?.avatarUrl,
-                                accentColorHex = "#2563EB",
+                                displayName = if (isGuest) "Guest" else (profile?.displayName ?: "User"),
+                                avatarUrl = if (isGuest) null else profile?.avatarUrl,
+                                accentColorHex = if (isGuest) "#475569" else "#2563EB",
                                 size = 30.dp
                             )
                         }
@@ -270,7 +326,7 @@ fun NineLivesApp(
                             val selected = !showRecentOverlay && selectedTab == tab
                             NavigationBarItem(
                                 selected = selected,
-                                onClick = { showRecentOverlay = false; selectedTab = tab },
+                                onClick = { showRecentOverlay = false; selectedTabName = tab.name },
                                 icon = {
                                     Icon(
                                         if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -297,7 +353,7 @@ fun NineLivesApp(
                             val selected = !showRecentOverlay && selectedTab == tab
                             NavigationRailItem(
                                 selected = selected,
-                                onClick = { showRecentOverlay = false; selectedTab = tab },
+                                onClick = { showRecentOverlay = false; selectedTabName = tab.name },
                                 icon = {
                                     Icon(
                                         if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -342,7 +398,7 @@ fun NineLivesApp(
                             RecentFilesScreen(
                                 accounts = accounts,
                                 files = files,
-                                onFileClick = { selectedFileForInfo = it }
+                                onFileClick = { selectedFileIdForInfo = it.id }
                             )
                         } else {
                             when (selectedTab) {
@@ -351,15 +407,18 @@ fun NineLivesApp(
                                     accounts = accounts,
                                     files = files,
                                     uploads = uploads,
+                                    isGuest = isGuest,
+                                    isConnectingGoogle = isConnectingGoogle,
                                     isSyncingAll = isSyncingAll,
                                     isOAuthConfigured = viewModel.isOAuthConfigured,
+                                    onConnectGoogle = connectGoogleAccount,
                                     onConnectAccount = { launchOAuth(null) },
                                     onSyncAll = { viewModel.syncAllAccounts() },
                                     onUploadClick = { showUploadDestDialog = true },
-                                    onOpenAccountsTab = { selectedTab = NineLivesTab.ACCOUNTS },
-                                    onOpenFilesTab = { selectedTab = NineLivesTab.FILES },
+                                    onOpenAccountsTab = { selectedTabName = NineLivesTab.ACCOUNTS.name },
+                                    onOpenFilesTab = { selectedTabName = NineLivesTab.FILES.name },
                                     onOpenUploadsSheet = { showUploadSheet = true },
-                                    onFileClick = { selectedFileForInfo = it }
+                                    onFileClick = { selectedFileIdForInfo = it.id }
                                 )
                                 NineLivesTab.FILES -> FileExplorerScreen(
                                     accounts = accounts,
@@ -378,7 +437,7 @@ fun NineLivesApp(
                                     onSortChange = viewModel::setSortOption,
                                     onToggleGridView = viewModel::toggleGridView,
                                     onCreateFolderClick = { showCreateFolderDialog = true },
-                                    onFileClick = { selectedFileForInfo = it },
+                                    onFileClick = { selectedFileIdForInfo = it.id },
                                     onRenameFolderClick = { folderToRename = it },
                                     onTrashFolderClick = { folderToTrash = it }
                                 )
@@ -408,7 +467,11 @@ fun NineLivesApp(
                                     profile = profile,
                                     auditLogs = auditLogs,
                                     auditFilter = auditFilter,
+                                    isGuest = isGuest,
+                                    isConnectingGoogle = isConnectingGoogle,
                                     isOAuthConfigured = viewModel.isOAuthConfigured,
+                                    onConnectGoogle = connectGoogleAccount,
+                                    onSignOut = { signOutFromNineLives(credentialManager, scope, onSignOutComplete) },
                                     onStrategyChange = viewModel::updateRoutingStrategy,
                                     onAuditFilterChange = viewModel::setAuditSeverityFilter,
                                     onClearAuditLogs = viewModel::clearAuditLogs
@@ -435,7 +498,7 @@ fun NineLivesApp(
     if (showUploadDestDialog) {
         UploadDestinationDialog(
             accounts = accounts,
-            routingLabel = profile?.strategy?.label ?: "Automatic (Balanced)",
+            routingLabel = profile?.strategy?.label ?: "Balanced",
             onDismiss = { showUploadDestDialog = false },
             onPickFiles = { manualId ->
                 showUploadDestDialog = false
@@ -449,7 +512,10 @@ fun NineLivesApp(
         ProfileSheet(
             profile = profile,
             accounts = accounts,
+            isGuest = isGuest,
+            isConnectingGoogle = isConnectingGoogle,
             onDismiss = { showProfileSheet = false },
+            onConnectGoogle = connectGoogleAccount,
             onSetPrimaryAccount = viewModel::setPrimaryAccount,
             onSignOut = {
                 showProfileSheet = false
@@ -474,29 +540,30 @@ fun NineLivesApp(
         FileInfoSheet(
             file = file,
             account = accounts.firstOrNull { it.id == file.storageAccountId },
-            onDismiss = { selectedFileForInfo = null },
-            onRename = { selectedFileForInfo = null; fileToRename = file },
-            onMove = { selectedFileForInfo = null; fileToMove = file },
+            onDismiss = { selectedFileIdForInfo = null },
+            onRename = { selectedFileIdForInfo = null; fileToRename = file },
+            onMove = { selectedFileIdForInfo = null; fileToMove = file },
             onDownload = {
-                selectedFileForInfo = null
-                pendingDownloadFile = file
+                selectedFileIdForInfo = null
+                pendingDownloadFileId = file.id
                 val exportName = if (file.mimeType.startsWith("application/vnd.google-apps.") && !file.name.endsWith(".pdf")) {
                     "${file.name}.pdf"
                 } else file.name
                 downloadLauncher.launch(exportName)
             },
             onOpenInDrive = {
-                selectedFileForInfo = null
+                selectedFileIdForInfo = null
                 val link = file.webViewLink
-                if (!link.isNullOrBlank()) {
+                val parsed = link?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                if (parsed != null && (parsed.scheme == "https" || parsed.scheme == "http")) {
                     try {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+                        context.startActivity(Intent(Intent.ACTION_VIEW, parsed))
                     } catch (_: Exception) {
-                        viewModel.showBanner("Unable to open link.", isError = true)
+                        viewModel.showBanner("Cannot open link.", isError = true)
                     }
                 }
             },
-            onTrash = { selectedFileForInfo = null; fileToTrash = file }
+            onTrash = { selectedFileIdForInfo = null; fileToTrash = file }
         )
     }
 

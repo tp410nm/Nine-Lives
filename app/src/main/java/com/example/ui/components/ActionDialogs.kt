@@ -14,9 +14,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -24,12 +27,12 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.LinkOff
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -71,6 +74,8 @@ fun FolderNameDialog(
     onConfirm: (String) -> Unit
 ) {
     var name by remember(initialName) { mutableStateOf(initialName) }
+    val trimmed = name.trim()
+    val isChanged = if (initialName.isEmpty()) trimmed.isNotEmpty() else (trimmed.isNotEmpty() && trimmed != initialName)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, style = MaterialTheme.typography.titleLarge) },
@@ -87,8 +92,8 @@ fun FolderNameDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(name.trim()) },
-                enabled = name.trim().isNotEmpty(),
+                onClick = { onConfirm(trimmed) },
+                enabled = isChanged,
                 modifier = Modifier.testTag("confirm_name_button")
             ) {
                 Text(confirmLabel)
@@ -119,7 +124,7 @@ fun MoveFileDialog(
         text = {
             Column {
                 Text(
-                    "Choose a destination folder inside the same Google Drive account.",
+                    "Same Drive only.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -136,7 +141,7 @@ fun MoveFileDialog(
                             RadioButton(selected = selectedFolderId == null, onClick = { selectedFolderId = null })
                             Icon(Icons.Outlined.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("/ (Drive Root)", style = MaterialTheme.typography.bodyMedium)
+                            Text("/ (Root)", style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                     items(sameAccountFolders, key = { it.id }) { folder ->
@@ -159,6 +164,7 @@ fun MoveFileDialog(
         confirmButton = {
             Button(
                 onClick = { onMove(sameAccountFolders.firstOrNull { it.id == selectedFolderId }) },
+                enabled = selectedFolderId != file.folderId,
                 modifier = Modifier.testTag("confirm_move_button")
             ) {
                 Text("Move")
@@ -182,7 +188,7 @@ fun DisconnectAccountDialog(
         title = { Text("Disconnect ${account.displayName}?") },
         text = {
             Text(
-                "This revokes and removes local encrypted OAuth credentials for ${account.googleEmail}. Your synced file and folder metadata will be preserved so you can reconnect anytime without losing context.",
+                "Removes local tokens for ${account.googleEmail}. Metadata stays saved.",
                 style = MaterialTheme.typography.bodyMedium
             )
         },
@@ -214,7 +220,7 @@ fun ConfirmTrashDialog(
         title = { Text("Move to Trash?") },
         text = {
             Text(
-                "\"$itemName\" (${if (isFolder) "folder" else "file"}) will be moved to Google Drive Trash and can be restored later.",
+                "Move \"$itemName\" (${if (isFolder) "folder" else "file"}) to Drive Trash?",
                 style = MaterialTheme.typography.bodyMedium
             )
         },
@@ -222,7 +228,7 @@ fun ConfirmTrashDialog(
             Button(
                 onClick = onConfirm,
                 modifier = Modifier.testTag("confirm_trash_button")
-            ) { Text("Move to Trash") }
+            ) { Text("Trash") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -240,11 +246,11 @@ fun PermanentDeleteDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Outlined.DeleteForever, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-        title = { Text("Permanently Delete?") },
+        title = { Text("Delete Forever?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "\"$itemName\" will be permanently deleted from Google Drive and removed from Nine Lives. This action cannot be undone.",
+                    "\"$itemName\" will be removed from Drive.",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Row(
@@ -254,7 +260,7 @@ fun PermanentDeleteDialog(
                         .clickable { acknowledged = !acknowledged }
                 ) {
                     Checkbox(checked = acknowledged, onCheckedChange = { acknowledged = it })
-                    Text("I understand this cannot be undone", style = MaterialTheme.typography.bodySmall)
+                    Text("Cannot be undone", style = MaterialTheme.typography.bodySmall)
                 }
             }
         },
@@ -265,7 +271,7 @@ fun PermanentDeleteDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                 modifier = Modifier.testTag("confirm_permanent_delete_button")
             ) {
-                Text("Delete Forever")
+                Text("Delete")
             }
         },
         dismissButton = {
@@ -287,11 +293,16 @@ fun UploadDestinationDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Outlined.CloudUpload, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-        title = { Text("Upload to Nine Lives") },
+        title = { Text("Upload") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 300.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Text(
-                    "Select Automatic routing ($routingLabel) or pin a specific verified Google Drive account.",
+                    "Auto ($routingLabel) or pick a Drive.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -305,7 +316,7 @@ fun UploadDestinationDialog(
                 ) {
                     RadioButton(selected = selectedAccountId == null, onClick = { selectedAccountId = null })
                     Column {
-                        Text("Automatic Storage Router", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text("Auto", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                         Text(routingLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
@@ -329,7 +340,7 @@ fun UploadDestinationDialog(
                     }
                 }
                 if (readyAccounts.isEmpty()) {
-                    InlineBanner("No ready accounts connected. Connect a Google Drive account first.", isWarning = true)
+                    InlineBanner("No ready Drives.", isWarning = true)
                 }
             }
         },
@@ -339,7 +350,7 @@ fun UploadDestinationDialog(
                 enabled = readyAccounts.isNotEmpty(),
                 modifier = Modifier.testTag("choose_files_to_upload_button")
             ) {
-                Text("Choose Files")
+                Text("Pick Files")
             }
         },
         dismissButton = {
@@ -365,6 +376,7 @@ fun FileInfoSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -377,14 +389,13 @@ fun FileInfoSheet(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     InfoRow("Path", file.virtualPath)
-                    InfoRow("Account", account?.googleEmail ?: "Unknown account")
+                    InfoRow("Drive", account?.googleEmail ?: "Unknown")
                     InfoRow("Size", formatBytes(file.sizeBytes))
-                    InfoRow("Category", file.fileCategory.label)
-                    InfoRow("MIME Type", file.mimeType)
+                    InfoRow("Type", file.fileCategory.label)
                     if (file.driveModifiedEpochMs > 0L) {
                         InfoRow("Modified", dateFmt.format(Date(file.driveModifiedEpochMs)))
                     }
-                    InfoRow("Drive ID", file.providerFileId)
+                    InfoRow("ID", file.providerFileId)
                 }
             }
 
@@ -421,7 +432,7 @@ fun FileInfoSheet(
             ) {
                 Icon(Icons.Outlined.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Move to Trash")
+                Text("Trash")
             }
         }
     }
@@ -432,7 +443,10 @@ fun FileInfoSheet(
 fun ProfileSheet(
     profile: UserProfileDoc?,
     accounts: List<StorageAccountDoc>,
+    isGuest: Boolean,
+    isConnectingGoogle: Boolean,
     onDismiss: () -> Unit,
+    onConnectGoogle: () -> Unit,
     onSetPrimaryAccount: (String?) -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -440,30 +454,66 @@ fun ProfileSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 AccountAvatar(
-                    displayName = profile?.displayName ?: "User",
-                    avatarUrl = profile?.avatarUrl,
-                    accentColorHex = "#2563EB",
+                    displayName = if (isGuest) "Guest" else (profile?.displayName ?: "User"),
+                    avatarUrl = if (isGuest) null else profile?.avatarUrl,
+                    accentColorHex = if (isGuest) "#475569" else "#2563EB",
                     size = 48.dp
                 )
                 Spacer(Modifier.width(12.dp))
-                Column {
-                    Text(profile?.displayName ?: "Nine Lives User", style = MaterialTheme.typography.titleMedium)
-                    Text(profile?.email ?: "", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (isGuest) "Guest" else (profile?.displayName ?: "User"),
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        if (isGuest) "Local session" else (profile?.email ?: ""),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
+
+            if (isGuest) {
+                Button(
+                    onClick = onConnectGoogle,
+                    enabled = !isConnectingGoogle,
+                    modifier = Modifier.fillMaxWidth().testTag("profile_connect_google_button")
+                ) {
+                    if (isConnectingGoogle) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Connecting...")
+                    } else {
+                        Text("Connect Google")
+                    }
+                }
+            }
+
             HorizontalDivider()
-            Text("Primary Storage Account", style = MaterialTheme.typography.titleSmall)
-            if (accounts.isEmpty()) {
-                Text("No Google Drive accounts connected yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Primary Drive", style = MaterialTheme.typography.titleSmall)
+            val activeAccounts = accounts.filter { it.accountStatus != AccountStatus.DISCONNECTED }
+            if (activeAccounts.isEmpty()) {
+                Text("No Drives connected.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
-                accounts.filter { it.accountStatus != AccountStatus.DISCONNECTED }.forEach { acct ->
-                    val isPrimary = acct.primaryAccount || profile?.primaryAccountId == acct.id
+                activeAccounts.forEach { acct ->
+                    val isPrimary = if (!profile?.primaryAccountId.isNullOrBlank()) {
+                        profile.primaryAccountId == acct.id
+                    } else {
+                        acct.primaryAccount
+                    }
                     Surface(
                         color = if (isPrimary) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, if (isPrimary) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline),
@@ -486,7 +536,7 @@ fun ProfileSheet(
                             Column(Modifier.weight(1f)) {
                                 Text(acct.googleEmail, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    if (isPrimary) "Preferred primary account" else "Tap to set as primary",
+                                    if (isPrimary) "Primary" else "Tap to set",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -500,7 +550,7 @@ fun ProfileSheet(
                 onClick = onSignOut,
                 modifier = Modifier.fillMaxWidth().testTag("sign_out_button")
             ) {
-                Text("Sign Out of Nine Lives")
+                Text(if (isGuest) "Exit Guest" else "Sign out")
             }
         }
     }
@@ -517,7 +567,8 @@ private fun InfoRow(label: String, value: String) {
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
         )
     }
 }

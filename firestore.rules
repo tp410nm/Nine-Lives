@@ -175,7 +175,7 @@ service cloud.firestore {
         isValidUserProfile(incoming(), userId) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'primaryAccountId', 'routingStrategy', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'avatarUrl', 'primaryAccountId', 'routingStrategy', 'updatedAt']);
 
       allow delete: if isOwner(userId) && isValidId(userId);
 

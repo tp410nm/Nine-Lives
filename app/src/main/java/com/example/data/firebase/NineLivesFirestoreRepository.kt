@@ -148,9 +148,11 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             val docRef = userDoc(uid)
             path = docRef.path
             val existing = docRef.get().await()
+            val email = user.email?.takeIf { it.isNotBlank() }
+                ?: if (user.isAnonymous) "guest-$uid@local.invalid" else "user-$uid@local.invalid"
+            val displayName = user.displayName?.takeIf { it.isNotBlank() }
+                ?: if (user.isAnonymous) "Guest" else email.substringBefore("@")
             if (!existing.exists()) {
-                val email = user.email?.takeIf { it.isNotBlank() } ?: "user-$uid@local.invalid"
-                val displayName = user.displayName?.takeIf { it.isNotBlank() } ?: email.substringBefore("@")
                 val payload = mapOf<String, Any?>(
                     "userId" to uid,
                     "email" to email.take(320),
@@ -161,6 +163,25 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 docRef.set(payload).await()
+            } else if (!user.isAnonymous) {
+                // Sync profile after Guest links/upgrades to a Google account
+                val existingEmail = existing.getString("email").orEmpty()
+                val existingName = existing.getString("displayName").orEmpty()
+                val photoUrl = user.photoUrl?.toString()?.take(1024)
+                val updates = mutableMapOf<String, Any>()
+                if (existingEmail.endsWith("@local.invalid") && !email.endsWith("@local.invalid")) {
+                    updates["email"] = email.take(320)
+                }
+                if ((existingName.isBlank() || existingName == "Guest") && displayName.isNotBlank()) {
+                    updates["displayName"] = displayName.take(120)
+                }
+                if (photoUrl != null && existing.getString("avatarUrl") != photoUrl) {
+                    updates["avatarUrl"] = photoUrl
+                }
+                if (updates.isNotEmpty()) {
+                    updates["updatedAt"] = FieldValue.serverTimestamp()
+                    docRef.update(updates).await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -183,7 +204,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
-            logAudit("ROUTING_STRATEGY_UPDATED", AuditSeverity.INFO, "Upload routing strategy set to ${strategy.label}.")
+            logAudit("ROUTING_STRATEGY_UPDATED", AuditSeverity.INFO, "Routing set to ${strategy.label}.")
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -199,6 +220,9 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             val uid = requireUserId()
             path = accountsCol(uid).path
             val snapshot = accountsCol(uid).get().await()
+            if (accountId != null && snapshot.documents.none { it.id == accountId }) {
+                return Result.failure(IllegalArgumentException("Account not found."))
+            }
             val batch = db.batch()
             for (doc in snapshot.documents) {
                 val shouldBePrimary = accountId != null && doc.id == accountId
@@ -234,7 +258,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             logAudit(
                 action = "PRIMARY_ACCOUNT_CHANGED",
                 severity = AuditSeverity.INFO,
-                message = if (accountId != null) "Primary storage account updated." else "Primary storage account cleared.",
+                message = if (accountId != null) "Primary Drive updated." else "Primary Drive cleared.",
                 accountId = accountId
             )
             Result.success(Unit)
@@ -267,10 +291,14 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                 val allAccounts = accountsCol(uid).get().await()
                 if (allAccounts.size() >= MAX_CONNECTED_ACCOUNTS) {
                     return Result.failure(
-                        IllegalStateException("Nine Lives supports up to $MAX_CONNECTED_ACCOUNTS connected Google Drive accounts.")
+                        IllegalStateException("Max $MAX_CONNECTED_ACCOUNTS Google Drives reached.")
                     )
                 }
-                val isFirst = makePrimaryIfFirst && allAccounts.isEmpty
+                val hasActivePrimary = allAccounts.documents.any {
+                    it.getBoolean("primaryAccount") == true &&
+                        it.getString("status") != AccountStatus.DISCONNECTED.name
+                }
+                val isFirst = makePrimaryIfFirst && !hasActivePrimary
                 val payload = mapOf<String, Any?>(
                     "userId" to uid,
                     "googleEmail" to googleEmail.take(320),
@@ -296,7 +324,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                         )
                     ).await()
                 }
-                logAudit("ACCOUNT_CONNECTED", AuditSeverity.INFO, "Connected Google Drive account $googleEmail.", accountId = accountId)
+                logAudit("ACCOUNT_CONNECTED", AuditSeverity.INFO, "Connected $googleEmail.", accountId = accountId)
             } else {
                 // Reconnect preserves existing metadata, quota history, and file links.
                 val update = mapOf<String, Any?>(
@@ -308,7 +336,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 docRef.update(update).await()
-                logAudit("ACCOUNT_RECONNECTED", AuditSeverity.INFO, "Reconnected Google Drive account $googleEmail.", accountId = accountId)
+                logAudit("ACCOUNT_RECONNECTED", AuditSeverity.INFO, "Reconnected $googleEmail.", accountId = accountId)
             }
             Result.success(accountId)
         } catch (e: CancellationException) {
@@ -417,7 +445,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             logAudit(
                 action = "ACCOUNT_DISCONNECTED",
                 severity = AuditSeverity.WARNING,
-                message = "Disconnected $email. Synced file metadata was preserved.",
+                message = "Disconnected $email.",
                 accountId = accountId
             )
             Result.success(Unit)
@@ -437,19 +465,13 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
         return try {
             val uid = requireUserId()
             path = foldersCol(uid).path
+            // Fetch existing IDs once instead of N sequential reads per batch
+            val existingIds = foldersCol(uid).get().await().documents.mapTo(HashSet()) { it.id }
             folders.chunked(200).forEach { chunk ->
-                val refs = chunk.map { f ->
-                    val id = f.id.ifBlank { deterministicDocId("fld", f.storageAccountId, f.providerFolderId) }
-                    id to foldersCol(uid).document(id)
-                }
-                val existingIds = mutableSetOf<String>()
-                // Fetch existing docs so updates preserve `createdAt` and satisfy immutable rules.
-                for ((id, ref) in refs) {
-                    if (ref.get().await().exists()) existingIds.add(id)
-                }
                 val batch = db.batch()
-                for ((index, folder) in chunk.withIndex()) {
-                    val (docId, docRef) = refs[index]
+                for (folder in chunk) {
+                    val docId = folder.id.ifBlank { deterministicDocId("fld", folder.storageAccountId, folder.providerFolderId) }
+                    val docRef = foldersCol(uid).document(docId)
                     if (docId in existingIds) {
                         val update = mutableMapOf<String, Any>(
                             "name" to folder.name.take(512).ifBlank { "Untitled Folder" },
@@ -474,6 +496,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                             "updatedAt" to FieldValue.serverTimestamp()
                         ).filterValues { it != null }
                         batch.set(docRef, create)
+                        existingIds.add(docId)
                     }
                 }
                 batch.commit().await()
@@ -493,18 +516,13 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
         return try {
             val uid = requireUserId()
             path = filesCol(uid).path
+            // Fetch existing IDs once instead of N sequential reads per batch
+            val existingIds = filesCol(uid).get().await().documents.mapTo(HashSet()) { it.id }
             files.chunked(200).forEach { chunk ->
-                val refs = chunk.map { f ->
-                    val id = f.id.ifBlank { deterministicDocId("fil", f.storageAccountId, f.providerFileId) }
-                    id to filesCol(uid).document(id)
-                }
-                val existingIds = mutableSetOf<String>()
-                for ((id, ref) in refs) {
-                    if (ref.get().await().exists()) existingIds.add(id)
-                }
                 val batch = db.batch()
-                for ((index, file) in chunk.withIndex()) {
-                    val (docId, docRef) = refs[index]
+                for (file in chunk) {
+                    val docId = file.id.ifBlank { deterministicDocId("fil", file.storageAccountId, file.providerFileId) }
+                    val docRef = filesCol(uid).document(docId)
                     if (docId in existingIds) {
                         val update = mutableMapOf<String, Any>(
                             "name" to file.name.take(512).ifBlank { "Untitled" },
@@ -548,6 +566,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                             "updatedAt" to FieldValue.serverTimestamp()
                         ).filterValues { it != null }
                         batch.set(docRef, create)
+                        existingIds.add(docId)
                     }
                 }
                 batch.commit().await()
@@ -608,7 +627,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             val ref = filesCol(uid).document(fileId)
             path = ref.path
             val payload = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
-            if (name != null) payload["name"] = name.take(512)
+            if (!name.isNullOrBlank()) payload["name"] = name.trim().take(512)
             if (trashed != null) {
                 payload["trashed"] = trashed
                 payload["trashedAt"] = if (trashed) FieldValue.serverTimestamp() else FieldValue.delete()
@@ -617,7 +636,7 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                 payload["folderId"] = folderId?.take(128) ?: FieldValue.delete()
                 payload["providerParentId"] = providerParentId?.take(256) ?: FieldValue.delete()
             }
-            if (virtualPath != null) payload["virtualPath"] = virtualPath.take(2048)
+            if (!virtualPath.isNullOrBlank()) payload["virtualPath"] = virtualPath.take(2048)
             ref.update(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -643,14 +662,52 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
             val ref = foldersCol(uid).document(folderId)
             path = ref.path
             val payload = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
-            if (name != null) payload["name"] = name.take(512)
+            if (!name.isNullOrBlank()) payload["name"] = name.trim().take(512)
             if (trashed != null) payload["trashed"] = trashed
             if (updateParent) {
                 payload["parentFolderId"] = parentFolderId?.take(128) ?: FieldValue.delete()
                 payload["providerParentId"] = providerParentId?.take(256) ?: FieldValue.delete()
             }
-            if (virtualPath != null) payload["virtualPath"] = virtualPath.take(2048)
+            if (!virtualPath.isNullOrBlank()) payload["virtualPath"] = virtualPath.take(2048)
             ref.update(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateVirtualPathsBatch(
+        folderPaths: Map<String, String>,
+        filePaths: Map<String, String>
+    ): Result<Unit> {
+        if (folderPaths.isEmpty() && filePaths.isEmpty()) return Result.success(Unit)
+        var path = "users/unknown"
+        return try {
+            val uid = requireUserId()
+            path = userDoc(uid).path
+            val ops = mutableListOf<Pair<com.google.firebase.firestore.DocumentReference, String>>()
+            folderPaths.forEach { (id, vPath) ->
+                if (vPath.isNotBlank()) ops.add(foldersCol(uid).document(id) to vPath.take(2048))
+            }
+            filePaths.forEach { (id, vPath) ->
+                if (vPath.isNotBlank()) ops.add(filesCol(uid).document(id) to vPath.take(2048))
+            }
+            ops.chunked(200).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { (ref, vPath) ->
+                    batch.update(
+                        ref,
+                        mapOf(
+                            "virtualPath" to vPath,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                batch.commit().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -662,7 +719,10 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
 
     // --- Upload Sessions ---
 
-    suspend fun upsertUploadSession(session: UploadSessionDoc): Result<Unit> {
+    suspend fun upsertUploadSession(
+        session: UploadSessionDoc,
+        clearError: Boolean = false
+    ): Result<Unit> {
         var path = "users/unknown/uploadSessions/${session.id}"
         return try {
             val uid = requireUserId()
@@ -677,11 +737,16 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
                     "retryCount" to session.retryCount.coerceIn(0L, 50L),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                update["targetAccountId"] = session.targetAccountId?.take(128) ?: FieldValue.delete()
-                update["targetAccountEmail"] = session.targetAccountEmail?.take(320) ?: FieldValue.delete()
-                update["targetFolderId"] = session.targetFolderId?.take(128) ?: FieldValue.delete()
-                update["providerFileId"] = session.providerFileId?.take(256) ?: FieldValue.delete()
-                update["errorMessage"] = session.errorMessage?.take(1000) ?: FieldValue.delete()
+                // Only write non-null reference fields so partial pause/cancel/progress updates never erase metadata
+                if (!session.targetAccountId.isNullOrBlank()) update["targetAccountId"] = session.targetAccountId.take(128)
+                if (!session.targetAccountEmail.isNullOrBlank()) update["targetAccountEmail"] = session.targetAccountEmail.take(320)
+                if (!session.targetFolderId.isNullOrBlank()) update["targetFolderId"] = session.targetFolderId.take(128)
+                if (!session.providerFileId.isNullOrBlank()) update["providerFileId"] = session.providerFileId.take(256)
+                if (!session.errorMessage.isNullOrBlank()) {
+                    update["errorMessage"] = session.errorMessage.take(1000)
+                } else if (clearError) {
+                    update["errorMessage"] = FieldValue.delete()
+                }
                 ref.update(update).await()
             } else {
                 val create = mapOf<String, Any?>(
@@ -746,10 +811,16 @@ class NineLivesFirestoreRepository(private val db: FirebaseFirestore) {
         return try {
             val uid = requireUserId()
             path = auditCol(uid).path
-            val snap = auditCol(uid).limit(200).get().await()
-            val batch = db.batch()
-            snap.documents.forEach { batch.delete(it.reference) }
-            batch.commit().await()
+            var rounds = 0
+            while (rounds < 20) {
+                val snap = auditCol(uid).limit(200).get().await()
+                if (snap.isEmpty) break
+                val batch = db.batch()
+                snap.documents.forEach { batch.delete(it.reference) }
+                batch.commit().await()
+                if (snap.size() < 200) break
+                rounds++
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

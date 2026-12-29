@@ -1,6 +1,7 @@
 package com.example.data.upload
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.data.firebase.NineLivesFirestoreRepository
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -34,14 +36,15 @@ import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+private sealed class ProbeResult {
+    data class InProgress(val offset: Long) : ProbeResult()
+    data class Completed(val providerFileId: String?) : ProbeResult()
+    data object Expired : ProbeResult()
+    data object Unknown : ProbeResult()
+}
+
 /**
  * Real Google Drive API v3 resumable chunked upload manager.
- *
- * - Reads files safely via Android Storage Access Framework ContentResolver (no broad storage perms).
- * - Routes via quota-verified StorageRouter (supports manual override & automatic balancing).
- * - Prevents duplicate concurrent uploads using deterministic `dedupeKey`.
- * - Tracks real byte-level upload progress (chunks of 256 KB * 4 = 1 MB).
- * - Probes Google resumable session status (HTTP 308 Range header) for safe retries after interruptions.
  */
 class UploadManager(
     private val context: Context,
@@ -68,21 +71,37 @@ class UploadManager(
         onRoutingRejected: (String) -> Unit
     ) {
         scope.launch(Dispatchers.IO) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    contentUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+                // Not all document providers grant persistable permissions.
+            }
+
             val metadata = readUriMetadata(contentUri)
             if (metadata == null) {
                 withContext(Dispatchers.Main) {
-                    onRoutingRejected("Could not read selected file metadata.")
+                    onRoutingRejected("Cannot read file.")
                 }
                 return@launch
             }
 
             val (fileName, mimeType, fileSize) = metadata
-            val dedupeKey = deterministicDocId("upl", userId, fileName, fileSize.toString(), manualAccountId ?: "auto")
+            val dedupeKey = deterministicDocId(
+                "upl",
+                userId,
+                fileName,
+                fileSize.toString(),
+                manualAccountId ?: "auto",
+                targetFolderId ?: "root"
+            )
 
             val existingDuplicate = dao.findActiveDuplicateUpload(userId, dedupeKey)
             if (existingDuplicate != null) {
                 withContext(Dispatchers.Main) {
-                    onDuplicateDetected("$fileName is already queued or uploading.")
+                    onDuplicateDetected("$fileName already queued.")
                 }
                 return@launch
             }
@@ -104,6 +123,7 @@ class UploadManager(
             }
 
             val sessionId = "up_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+            pausedSessions.remove(sessionId)
             val localEntity = LocalUploadEntity(
                 sessionId = sessionId,
                 userId = userId,
@@ -137,12 +157,13 @@ class UploadManager(
                     status = UploadStatus.QUEUED.name,
                     retryCount = 0L,
                     dedupeKey = dedupeKey
-                )
+                ),
+                clearError = true
             )
             firestoreRepo.logAudit(
                 action = "UPLOAD_QUEUED",
                 severity = AuditSeverity.INFO,
-                message = "Queued $fileName -> ${selectedAccount.googleEmail} (${routing.reason})",
+                message = "Queued $fileName -> ${selectedAccount.googleEmail}.",
                 accountId = selectedAccount.id
             )
 
@@ -158,7 +179,7 @@ class UploadManager(
     ) {
         scope.launch(Dispatchers.IO) {
             val entity = dao.getUpload(sessionId) ?: return@launch
-            if (entity.status == UploadStatus.COMPLETED.name) return@launch
+            if (entity.status == UploadStatus.COMPLETED.name || entity.status == UploadStatus.CANCELLED.name) return@launch
             pausedSessions.remove(sessionId)
             val updated = entity.copy(
                 status = UploadStatus.QUEUED.name,
@@ -176,7 +197,10 @@ class UploadManager(
         activeJobs[sessionId]?.cancel()
         scope.launch(Dispatchers.IO) {
             val entity = dao.getUpload(sessionId) ?: return@launch
-            if (entity.status == UploadStatus.UPLOADING.name || entity.status == UploadStatus.QUEUED.name) {
+            if (entity.status == UploadStatus.UPLOADING.name ||
+                entity.status == UploadStatus.QUEUED.name ||
+                entity.status == UploadStatus.ROUTING.name
+            ) {
                 val paused = entity.copy(status = UploadStatus.PAUSED.name, updatedAtEpochMs = System.currentTimeMillis())
                 dao.upsertUpload(paused)
                 firestoreRepo.upsertUploadSession(
@@ -222,7 +246,8 @@ class UploadManager(
                     status = UploadStatus.CANCELLED.name,
                     retryCount = cancelled.retryCount.toLong(),
                     dedupeKey = cancelled.dedupeKey
-                )
+                ),
+                clearError = true
             )
         }
     }
@@ -234,118 +259,159 @@ class UploadManager(
         targetVirtualFolderPath: String
     ) {
         activeJobs[initial.sessionId]?.cancel()
-        val job = scope.launch(Dispatchers.IO) {
+        lateinit var job: Job
+        job = scope.launch(Dispatchers.IO) {
             var current = initial
             try {
+                if (pausedSessions.contains(current.sessionId)) return@launch
                 val accountId = current.targetAccountId
-                    ?: throw IllegalStateException("Upload session has no destination account.")
+                    ?: throw IllegalStateException("No target Drive.")
                 val token = oAuthManager.getValidAccessToken(accountId).getOrThrow()
+                if (pausedSessions.contains(current.sessionId)) return@launch
 
-                // 1. Initiate resumable session if missing
-                val uploadUrl = current.resumableUploadUrl?.takeIf { it.isNotBlank() }
-                    ?: initiateResumableSession(
+                // 1. Reuse existing resumable session or initiate a fresh one
+                var uploadUrl = current.resumableUploadUrl?.takeIf { it.isNotBlank() }
+                var offset = 0L
+                var createdProviderFileId: String? = null
+
+                if (uploadUrl != null && current.uploadedBytes > 0L) {
+                    when (val probe = probeResumableOffset(uploadUrl, current.totalBytes)) {
+                        is ProbeResult.Completed -> {
+                            createdProviderFileId = probe.providerFileId
+                            offset = current.totalBytes
+                        }
+                        is ProbeResult.InProgress -> {
+                            offset = probe.offset
+                        }
+                        ProbeResult.Expired -> {
+                            uploadUrl = null
+                            offset = 0L
+                            current = current.copy(uploadedBytes = 0L, resumableUploadUrl = null)
+                        }
+                        ProbeResult.Unknown -> {
+                            // Keep session URL and resume from last acknowledged offset safely
+                            offset = current.uploadedBytes.coerceAtMost(current.totalBytes)
+                        }
+                    }
+                }
+                if (pausedSessions.contains(current.sessionId)) return@launch
+
+                if (uploadUrl == null && createdProviderFileId == null) {
+                    uploadUrl = initiateResumableSession(
                         accessToken = token,
                         fileName = current.fileName,
                         mimeType = current.mimeType,
                         totalBytes = current.totalBytes,
                         providerParentId = current.targetProviderFolderId
                     )
+                }
+                if (pausedSessions.contains(current.sessionId)) return@launch
 
                 current = current.copy(
                     resumableUploadUrl = uploadUrl,
+                    uploadedBytes = offset.coerceAtMost(current.totalBytes),
                     status = UploadStatus.UPLOADING.name,
+                    errorMessage = null,
                     updatedAtEpochMs = System.currentTimeMillis()
                 )
                 dao.upsertUpload(current)
-                syncSessionDoc(current, targetAccountEmail, null)
+                syncSessionDoc(current, targetAccountEmail, createdProviderFileId, clearError = true)
 
-                // 2. Probe remote offset if resuming an interrupted upload
-                var offset = if (current.uploadedBytes > 0L) {
-                    probeResumableOffset(uploadUrl, current.totalBytes) ?: 0L
-                } else {
-                    0L
-                }
+                // 2. Stream chunks using ContentResolver if not already completed remotely
+                if (createdProviderFileId == null && uploadUrl != null) {
+                    val uri = Uri.parse(current.contentUri)
+                    val inputStream = try {
+                        context.contentResolver.openInputStream(uri)
+                    } catch (se: SecurityException) {
+                        throw IllegalStateException("File permission expired. Re-select file.")
+                    } ?: throw IllegalStateException("Cannot open file stream.")
 
-                // 3. Stream chunks using ContentResolver
-                val uri = Uri.parse(current.contentUri)
-                val inputStream = context.contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("Unable to open selected file stream.")
+                    val mediaType = current.mimeType.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+                    inputStream.use { stream ->
+                        skipFully(stream, offset)
+                        val buffer = ByteArray(CHUNK_SIZE_BYTES)
+                        var lastFirestoreSyncMs = 0L
 
-                var createdProviderFileId: String? = null
-                inputStream.use { stream ->
-                    skipFully(stream, offset)
-                    val buffer = ByteArray(CHUNK_SIZE_BYTES)
-                    var lastFirestoreSyncMs = 0L
+                        while (offset < current.totalBytes || (current.totalBytes == 0L && offset == 0L)) {
+                            if (pausedSessions.contains(current.sessionId)) return@launch
 
-                    while (offset < current.totalBytes || (current.totalBytes == 0L && offset == 0L)) {
-                        if (pausedSessions.contains(current.sessionId)) return@launch
+                            val bytesRead = if (current.totalBytes == 0L) 0 else readChunk(stream, buffer)
+                            if (bytesRead <= 0 && current.totalBytes > 0L) {
+                                throw IllegalStateException("File stream ended early before upload finished.")
+                            }
 
-                        val bytesRead = if (current.totalBytes == 0L) 0 else readChunk(stream, buffer)
-                        if (bytesRead <= 0 && current.totalBytes > 0L) break
+                            val endByte = (offset + bytesRead - 1).coerceAtLeast(0L)
+                            val rangeHeader = if (current.totalBytes == 0L) {
+                                "bytes */0"
+                            } else {
+                                "bytes $offset-$endByte/${current.totalBytes}"
+                            }
 
-                        val endByte = (offset + bytesRead - 1).coerceAtLeast(0L)
-                        val rangeHeader = if (current.totalBytes == 0L) {
-                            "bytes */0"
-                        } else {
-                            "bytes $offset-$endByte/${current.totalBytes}"
-                        }
+                            val chunkBody = buffer.copyOf(bytesRead.coerceAtLeast(0))
+                                .toRequestBody(mediaType)
 
-                        val chunkBody = buffer.copyOf(bytesRead.coerceAtLeast(0))
-                            .toRequestBody(current.mimeType.toMediaType())
+                            val putRequest = Request.Builder()
+                                .url(uploadUrl)
+                                .put(chunkBody)
+                                .header("Content-Range", rangeHeader)
+                                .header("Content-Type", mediaType.toString())
+                                .build()
 
-                        val putRequest = Request.Builder()
-                            .url(uploadUrl)
-                            .put(chunkBody)
-                            .header("Content-Range", rangeHeader)
-                            .header("Content-Type", current.mimeType)
-                            .build()
-
-                        httpClient.newCall(putRequest).execute().use { resp ->
-                            when (resp.code) {
-                                200, 201 -> {
-                                    val json = resp.body?.string().orEmpty()
-                                    createdProviderFileId = try {
-                                        JSONObject(json).optString("id").takeIf { it.isNotBlank() }
-                                    } catch (_: Exception) {
-                                        null
+                            val prevOffset = offset
+                            httpClient.newCall(putRequest).execute().use { resp ->
+                                when (resp.code) {
+                                    200, 201 -> {
+                                        val json = resp.body?.string().orEmpty()
+                                        createdProviderFileId = try {
+                                            JSONObject(json).optString("id").takeIf { it.isNotBlank() }
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                        offset = current.totalBytes
                                     }
-                                    offset = current.totalBytes
-                                }
-                                308 -> {
-                                    val range = resp.header("Range")
-                                    val confirmedEnd = parseRangeEnd(range)
-                                    offset = if (confirmedEnd != null) confirmedEnd + 1 else offset + bytesRead
-                                }
-                                else -> {
-                                    val errBody = resp.body?.string().orEmpty().take(300)
-                                    val message = when (resp.code) {
-                                        403 -> "Insufficient storage or Drive permission denied."
-                                        404 -> "Resumable upload session expired. Tap retry to start fresh."
-                                        429 -> "Rate limited by Google Drive. Please retry shortly."
-                                        else -> "Upload failed (HTTP ${resp.code}): $errBody"
+                                    308 -> {
+                                        val confirmedEnd = parseRangeEnd(resp.header("Range"))
+                                        offset = if (confirmedEnd != null) confirmedEnd + 1L else 0L
+                                        if (offset <= prevOffset) {
+                                            // Forward stream cannot rewind arbitrarily; retry probes real offset from byte 0
+                                            throw IllegalStateException("Upload interrupted at byte $offset. Tap retry.")
+                                        }
                                     }
-                                    throw IllegalStateException(message)
+                                    else -> {
+                                        val errBody = resp.body?.string().orEmpty().take(200)
+                                        val message = when (resp.code) {
+                                            403 -> "Storage full or access denied."
+                                            404, 410 -> "Upload session expired. Tap retry."
+                                            429 -> "Rate limited. Retry shortly."
+                                            else -> "Upload failed (HTTP ${resp.code}): $errBody"
+                                        }
+                                        throw IllegalStateException(message)
+                                    }
                                 }
                             }
+
+                            current = current.copy(
+                                uploadedBytes = offset.coerceAtMost(current.totalBytes),
+                                updatedAtEpochMs = System.currentTimeMillis()
+                            )
+                            dao.upsertUpload(current)
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastFirestoreSyncMs > 1200L || offset >= current.totalBytes) {
+                                syncSessionDoc(current, targetAccountEmail, createdProviderFileId)
+                                lastFirestoreSyncMs = now
+                            }
+
+                            if (current.totalBytes == 0L) break
                         }
-
-                        current = current.copy(
-                            uploadedBytes = offset.coerceAtMost(current.totalBytes),
-                            updatedAtEpochMs = System.currentTimeMillis()
-                        )
-                        dao.upsertUpload(current)
-
-                        val now = System.currentTimeMillis()
-                        if (now - lastFirestoreSyncMs > 1200L || offset >= current.totalBytes) {
-                            syncSessionDoc(current, targetAccountEmail, createdProviderFileId)
-                            lastFirestoreSyncMs = now
-                        }
-
-                        if (current.totalBytes == 0L) break
                     }
                 }
 
-                // 4. Mark complete and upsert virtual file record immediately
+                // 3. Verify completion before marking DONE
+                if (offset < current.totalBytes && createdProviderFileId == null) {
+                    throw IllegalStateException("Upload incomplete. Tap retry.")
+                }
+
                 current = current.copy(
                     status = UploadStatus.COMPLETED.name,
                     uploadedBytes = current.totalBytes,
@@ -354,7 +420,7 @@ class UploadManager(
                     updatedAtEpochMs = System.currentTimeMillis()
                 )
                 dao.upsertUpload(current)
-                syncSessionDoc(current, targetAccountEmail, createdProviderFileId)
+                syncSessionDoc(current, targetAccountEmail, createdProviderFileId, clearError = true)
 
                 val createdId = createdProviderFileId
                 if (!createdId.isNullOrBlank()) {
@@ -399,6 +465,7 @@ class UploadManager(
                 current = current.copy(
                     status = UploadStatus.FAILED.name,
                     resumableUploadUrl = if (clearUrl) null else current.resumableUploadUrl,
+                    uploadedBytes = if (clearUrl) 0L else current.uploadedBytes,
                     errorMessage = msg,
                     updatedAtEpochMs = System.currentTimeMillis()
                 )
@@ -407,11 +474,11 @@ class UploadManager(
                 firestoreRepo.logAudit(
                     action = "UPLOAD_FAILED",
                     severity = AuditSeverity.ERROR,
-                    message = "Upload failed for ${current.fileName}: $msg",
+                    message = "Upload failed (${current.fileName}): $msg",
                     accountId = current.targetAccountId
                 )
             } finally {
-                activeJobs.remove(initial.sessionId)
+                activeJobs.remove(initial.sessionId, job)
             }
         }
         activeJobs[initial.sessionId] = job
@@ -431,24 +498,25 @@ class UploadManager(
             }
         }.toString()
 
+        val safeMime = mimeType.toMediaTypeOrNull()?.toString() ?: "application/octet-stream"
         val request = Request.Builder()
             .url("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,parents,webViewLink,md5Checksum")
             .post(metadata.toRequestBody("application/json; charset=UTF-8".toMediaType()))
             .header("Authorization", "Bearer $accessToken")
-            .header("X-Upload-Content-Type", mimeType)
+            .header("X-Upload-Content-Type", safeMime)
             .header("X-Upload-Content-Length", totalBytes.toString())
             .build()
 
         httpClient.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Could not start resumable upload (HTTP ${resp.code}).")
+                throw IllegalStateException("Upload start failed (HTTP ${resp.code}).")
             }
             return resp.header("Location")?.takeIf { it.isNotBlank() }
-                ?: throw IllegalStateException("Google Drive did not return a resumable upload Location header.")
+                ?: throw IllegalStateException("Missing resumable upload URL.")
         }
     }
 
-    private fun probeResumableOffset(uploadUrl: String, totalBytes: Long): Long? {
+    private fun probeResumableOffset(uploadUrl: String, totalBytes: Long): ProbeResult {
         val req = Request.Builder()
             .url(uploadUrl)
             .put(ByteArray(0).toRequestBody(null))
@@ -456,19 +524,34 @@ class UploadManager(
             .build()
         return try {
             httpClient.newCall(req).execute().use { resp ->
-                if (resp.code == 308) {
-                    parseRangeEnd(resp.header("Range"))?.plus(1L) ?: 0L
-                } else null
+                when (resp.code) {
+                    200, 201 -> {
+                        val json = resp.body?.string().orEmpty()
+                        val id = try {
+                            JSONObject(json).optString("id").takeIf { it.isNotBlank() }
+                        } catch (_: Exception) {
+                            null
+                        }
+                        ProbeResult.Completed(id)
+                    }
+                    308 -> {
+                        val nextOffset = parseRangeEnd(resp.header("Range"))?.plus(1L) ?: 0L
+                        ProbeResult.InProgress(nextOffset)
+                    }
+                    404, 410 -> ProbeResult.Expired
+                    else -> ProbeResult.Unknown
+                }
             }
         } catch (_: Exception) {
-            null
+            ProbeResult.Unknown
         }
     }
 
     private suspend fun syncSessionDoc(
         entity: LocalUploadEntity,
         targetAccountEmail: String,
-        providerFileId: String?
+        providerFileId: String?,
+        clearError: Boolean = false
     ) {
         firestoreRepo.upsertUploadSession(
             UploadSessionDoc(
@@ -486,7 +569,8 @@ class UploadManager(
                 retryCount = entity.retryCount.toLong(),
                 dedupeKey = entity.dedupeKey,
                 errorMessage = entity.errorMessage
-            )
+            ),
+            clearError = clearError
         )
     }
 
@@ -494,20 +578,24 @@ class UploadManager(
         val resolver = context.contentResolver
         var name = "upload_file"
         var size = -1L
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameIdx >= 0) cursor.getString(nameIdx)?.let { name = it }
-                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+                    }
                 }
+            if (size < 0L) {
+                size = resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
             }
-        if (size < 0L) {
-            size = resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+            val mime = resolver.getType(uri) ?: "application/octet-stream"
+            return Triple(name, mime, size.coerceAtLeast(0L))
+        } catch (_: Exception) {
+            return null
         }
-        val mime = resolver.getType(uri) ?: "application/octet-stream"
-        return Triple(name, mime, size.coerceAtLeast(0L))
     }
 
     private fun readChunk(stream: InputStream, buffer: ByteArray): Int {
@@ -533,15 +621,15 @@ class UploadManager(
         }
     }
 
-    private fun parseRangeEnd(rangeHeader: String?): Long? {
-        if (rangeHeader.isNullOrBlank()) return null
-        // Format: "bytes=0-1048575"
-        val afterDash = rangeHeader.substringAfter("-", "")
-        return afterDash.toLongOrNull()
-    }
-
     companion object {
         // 1 MiB chunk (multiple of Google Drive's required 256 KiB granularity)
         private const val CHUNK_SIZE_BYTES = 1024 * 1024
+
+        internal fun parseRangeEnd(rangeHeader: String?): Long? {
+            if (rangeHeader.isNullOrBlank()) return null
+            // Format: "bytes=0-1048575"
+            val afterDash = rangeHeader.substringAfter("-", "")
+            return afterDash.trim().toLongOrNull()
+        }
     }
 }
