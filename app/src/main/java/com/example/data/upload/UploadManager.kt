@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.net.toUri
 import com.example.data.firebase.NineLivesFirestoreRepository
 import com.example.data.local.LocalUploadEntity
 import com.example.data.local.NineLivesDao
@@ -174,7 +175,7 @@ class UploadManager(
     fun retryUpload(
         scope: CoroutineScope,
         sessionId: String,
-        targetAccountEmail: String,
+        targetAccountEmail: String?,
         targetVirtualFolderPath: String = "/"
     ) {
         scope.launch(Dispatchers.IO) {
@@ -227,6 +228,7 @@ class UploadManager(
         activeJobs[sessionId]?.cancel()
         scope.launch(Dispatchers.IO) {
             val entity = dao.getUpload(sessionId) ?: return@launch
+            if (entity.status == UploadStatus.COMPLETED.name || entity.status == UploadStatus.CANCELLED.name) return@launch
             val cancelled = entity.copy(
                 status = UploadStatus.CANCELLED.name,
                 resumableUploadUrl = null,
@@ -255,7 +257,7 @@ class UploadManager(
     private fun launchSessionUpload(
         scope: CoroutineScope,
         initial: LocalUploadEntity,
-        targetAccountEmail: String,
+        targetAccountEmail: String?,
         targetVirtualFolderPath: String
     ) {
         activeJobs[initial.sessionId]?.cancel()
@@ -319,7 +321,7 @@ class UploadManager(
 
                 // 2. Stream chunks using ContentResolver if not already completed remotely
                 if (createdProviderFileId == null && uploadUrl != null) {
-                    val uri = Uri.parse(current.contentUri)
+                    val uri = current.contentUri.toUri()
                     val inputStream = try {
                         context.contentResolver.openInputStream(uri)
                     } catch (se: SecurityException) {
@@ -425,10 +427,11 @@ class UploadManager(
                 val createdId = createdProviderFileId
                 if (!createdId.isNullOrBlank()) {
                     val fileDocId = deterministicDocId("fil", accountId, createdId)
+                    val safeName = com.example.domain.VirtualPathReconstructor.sanitizeSegment(current.fileName)
                     val virtualPath = if (targetVirtualFolderPath == "/" || targetVirtualFolderPath.isBlank()) {
-                        "/${current.fileName}"
+                        "/$safeName"
                     } else {
-                        "${targetVirtualFolderPath.trimEnd('/')}/${current.fileName}"
+                        "${targetVirtualFolderPath.trimEnd('/')}/$safeName"
                     }
                     firestoreRepo.upsertFilesBatch(
                         listOf(
@@ -454,7 +457,7 @@ class UploadManager(
                 firestoreRepo.logAudit(
                     action = "UPLOAD_COMPLETED",
                     severity = AuditSeverity.INFO,
-                    message = "Uploaded ${current.fileName} to $targetAccountEmail.",
+                    message = "Uploaded ${current.fileName} to ${targetAccountEmail ?: "Google Drive"}.",
                     accountId = accountId
                 )
             } catch (e: CancellationException) {
@@ -549,7 +552,7 @@ class UploadManager(
 
     private suspend fun syncSessionDoc(
         entity: LocalUploadEntity,
-        targetAccountEmail: String,
+        targetAccountEmail: String?,
         providerFileId: String?,
         clearError: Boolean = false
     ) {
@@ -591,7 +594,12 @@ class UploadManager(
             if (size < 0L) {
                 size = resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
             }
-            val mime = resolver.getType(uri) ?: "application/octet-stream"
+            val rawMime = resolver.getType(uri)?.trim().orEmpty()
+            val mime = if (rawMime.length in 3..255 && MIME_TYPE_REGEX.matches(rawMime)) {
+                rawMime
+            } else {
+                "application/octet-stream"
+            }
             return Triple(name, mime, size.coerceAtLeast(0L))
         } catch (_: Exception) {
             return null
@@ -624,6 +632,7 @@ class UploadManager(
     companion object {
         // 1 MiB chunk (multiple of Google Drive's required 256 KiB granularity)
         private const val CHUNK_SIZE_BYTES = 1024 * 1024
+        private val MIME_TYPE_REGEX = Regex("^[a-zA-Z0-9.+\\-_]+/[a-zA-Z0-9.+\\-_]+(;.*)?$")
 
         internal fun parseRangeEnd(rangeHeader: String?): Long? {
             if (rangeHeader.isNullOrBlank()) return null

@@ -448,7 +448,13 @@ class NineLivesViewModel(
         val folders = (foldersState.value as? DataState.Success)?.data.orEmpty()
         val profile = (profileState.value as? DataState.Success)?.data
         val strategy = profile?.strategy ?: RoutingStrategy.AUTOMATIC
-        val targetFolder = targetFolderId?.let { id -> folders.firstOrNull { it.id == id } }
+        val rawFolder = targetFolderId?.let { id -> folders.firstOrNull { it.id == id } }
+        // Prevent pinning a folder from a different Drive when user manually picks another account
+        val targetFolder = if (manualAccountId != null && rawFolder?.storageAccountId != manualAccountId) {
+            null
+        } else {
+            rawFolder
+        }
         val effectiveAccountId = manualAccountId ?: targetFolder?.storageAccountId
 
         for (uri in uris) {
@@ -473,9 +479,8 @@ class NineLivesViewModel(
         val manager = uploadManager ?: return
         val accounts = (accountsState.value as? DataState.Success)?.data.orEmpty()
         val folders = (foldersState.value as? DataState.Success)?.data.orEmpty()
-        val email = session.targetAccountEmail
+        val email = session.targetAccountEmail?.takeIf { it.contains("@") }
             ?: accounts.firstOrNull { it.id == session.targetAccountId }?.googleEmail
-            ?: "Google Drive"
         val folderPath = session.targetFolderId?.let { id ->
             folders.firstOrNull { it.id == id }?.virtualPath
         } ?: "/"
@@ -541,9 +546,15 @@ class NineLivesViewModel(
         viewModelScope.launch {
             val accounts = (accountsState.value as? DataState.Success)?.data.orEmpty()
             val folders = (foldersState.value as? DataState.Success)?.data.orEmpty()
+            val profile = (profileState.value as? DataState.Success)?.data
             val parentFolder = parentFolderId?.let { id -> folders.firstOrNull { it.id == id } }
             val resolvedAccountId = parentFolder?.storageAccountId
                 ?: targetAccountId
+                ?: accounts.firstOrNull {
+                    it.accountStatus == AccountStatus.READY &&
+                        (it.id == profile?.primaryAccountId ||
+                            (profile?.primaryAccountId.isNullOrBlank() && it.primaryAccount))
+                }?.id
                 ?: accounts.firstOrNull { it.accountStatus == AccountStatus.READY }?.id
                 ?: run {
                     showBanner("Connect a ready Drive first.", isError = true)
@@ -562,7 +573,8 @@ class NineLivesViewModel(
                 return@launch
             }
             val parentPath = parentFolder?.virtualPath?.trimEnd('/') ?: ""
-            val vPath = "$parentPath/$cleanName"
+            val safeSegment = VirtualPathReconstructor.sanitizeSegment(cleanName)
+            val vPath = (if (parentPath.isEmpty()) "/$safeSegment" else "$parentPath/$safeSegment").take(2048)
             val docId = deterministicDocId("fld", resolvedAccountId, created.id)
             repo.upsertFoldersBatch(
                 listOf(
@@ -604,7 +616,8 @@ class NineLivesViewModel(
                 return@launch
             }
             val parentPath = file.virtualPath.substringBeforeLast("/", "")
-            val updatedPath = if (parentPath.isEmpty()) "/$clean" else "$parentPath/$clean"
+            val safeSegment = VirtualPathReconstructor.sanitizeSegment(clean)
+            val updatedPath = (if (parentPath.isEmpty()) "/$safeSegment" else "$parentPath/$safeSegment").take(2048)
             repo.updateFileMetadata(file.id, name = clean, virtualPath = updatedPath)
                 .onSuccess {
                     repo.logAudit("FILE_RENAMED", AuditSeverity.INFO, "Renamed '${file.name}' -> '$clean'.", file.storageAccountId, file.id)
@@ -689,11 +702,13 @@ class NineLivesViewModel(
                 showBanner("Move failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
-            val newPath = if (targetFolder == null) "/${file.name}" else "${targetFolder.virtualPath.trimEnd('/')}/${file.name}"
+            val safeSegment = VirtualPathReconstructor.sanitizeSegment(file.name)
+            val newPath = (if (targetFolder == null) "/$safeSegment" else "${targetFolder.virtualPath.trimEnd('/')}/$safeSegment").take(2048)
+            val newProviderParentId = resp.body()?.parents?.firstOrNull() ?: targetFolder?.providerFolderId
             repo.updateFileMetadata(
                 fileId = file.id,
                 folderId = targetFolder?.id,
-                providerParentId = targetFolder?.providerFolderId,
+                providerParentId = newProviderParentId,
                 updateParent = true,
                 virtualPath = newPath
             ).onSuccess {
@@ -790,9 +805,37 @@ class NineLivesViewModel(
                 showBanner("Delete failed (HTTP ${resp.code()}).", isError = true)
                 return@launch
             }
-            repo.deleteFolderDoc(folder.id)
+            // Google Drive deletes descendants when deleting a folder; clean up matching Firestore metadata.
+            val accountFolders = (foldersState.value as? DataState.Success)?.data.orEmpty()
+                .filter { it.storageAccountId == folder.storageAccountId }
+            val folderIdSet = linkedSetOf(folder.id)
+            val providerFolderIdSet = linkedSetOf(folder.providerFolderId)
+            val queue = ArrayDeque<Pair<String, String>>()
+            queue.add(folder.id to folder.providerFolderId)
+            while (queue.isNotEmpty()) {
+                val (curId, curProviderId) = queue.removeFirst()
+                for (child in accountFolders) {
+                    if (child.id !in folderIdSet &&
+                        (child.parentFolderId == curId ||
+                            (!child.providerParentId.isNullOrBlank() && child.providerParentId == curProviderId))
+                    ) {
+                        folderIdSet.add(child.id)
+                        providerFolderIdSet.add(child.providerFolderId)
+                        queue.add(child.id to child.providerFolderId)
+                    }
+                }
+            }
+            val childFileIds = (filesState.value as? DataState.Success)?.data.orEmpty()
+                .filter { f ->
+                    f.folderId in folderIdSet ||
+                        (f.storageAccountId == folder.storageAccountId &&
+                            !f.providerParentId.isNullOrBlank() &&
+                            f.providerParentId in providerFolderIdSet)
+                }
+                .map { it.id }
+            repo.deleteDocsBatch(folderIdSet.toList(), childFileIds)
                 .onSuccess {
-                    if (_currentFolderId.value == folder.id) _currentFolderId.value = null
+                    if (_currentFolderId.value in folderIdSet) _currentFolderId.value = null
                     repo.logAudit("FOLDER_DELETED_PERMANENT", AuditSeverity.WARNING, "Deleted folder '${folder.name}'.", folder.storageAccountId)
                     showBanner("Deleted.")
                 }

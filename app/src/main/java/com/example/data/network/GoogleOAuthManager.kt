@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Base64
+import androidx.core.net.toUri
 import com.example.BuildConfig
 import com.example.data.model.OAuthTokens
 import com.example.data.security.CredentialVault
@@ -50,7 +51,7 @@ class GoogleOAuthManager(
             userId = userId
         )
 
-        val uri = Uri.parse(AUTH_ENDPOINT).buildUpon()
+        val uri = AUTH_ENDPOINT.toUri().buildUpon()
             .appendQueryParameter("client_id", clientId)
             .appendQueryParameter("redirect_uri", REDIRECT_URI)
             .appendQueryParameter("response_type", "code")

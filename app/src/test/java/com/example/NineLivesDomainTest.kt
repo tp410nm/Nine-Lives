@@ -158,6 +158,11 @@ class NineLivesDomainTest {
         assertEquals("/Projects", paths["p1"])
         assertEquals("/Projects/NineLives", paths["p2"])
         assertEquals("/Projects/NineLives/spec.pdf", VirtualPathReconstructor.buildFilePath("spec.pdf", "p2", paths))
+        assertEquals("a_b", VirtualPathReconstructor.sanitizeSegment(" a/b "))
+        assertEquals("a b", VirtualPathReconstructor.sanitizeSegment("a\r\nb"))
+        assertEquals("untitled", VirtualPathReconstructor.sanitizeSegment(".."))
+        assertEquals("untitled", VirtualPathReconstructor.sanitizeSegment("."))
+        assertEquals("untitled", VirtualPathReconstructor.sanitizeSegment("   "))
         assertTrue(paths["c1"]!!.startsWith("/"))
         assertTrue(paths["c2"]!!.startsWith("/"))
     }

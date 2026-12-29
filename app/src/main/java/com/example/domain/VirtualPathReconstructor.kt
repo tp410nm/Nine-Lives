@@ -55,6 +55,10 @@ object VirtualPathReconstructor {
         return path.take(2048)
     }
 
-    private fun sanitizeSegment(raw: String): String =
-        raw.trim().replace('/', '_').ifEmpty { "untitled" }
+    fun sanitizeSegment(raw: String): String {
+        val cleaned = raw.replace(CR_LF_REGEX, " ").trim().replace('/', '_')
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "untitled" else cleaned
+    }
+
+    private val CR_LF_REGEX = Regex("[\\r\\n]+")
 }

@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 var session by remember { mutableStateOf(computeSession()) }
+                var pendingBanner by remember { mutableStateOf<String?>(null) }
 
                 DisposableEffect(firebaseAuth) {
                     if (firebaseAuth == null) {
@@ -160,20 +161,28 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         )
+                        LaunchedEffect(pendingBanner) {
+                            pendingBanner?.let { msg ->
+                                vm.showBanner(msg)
+                                pendingBanner = null
+                            }
+                        }
                         NineLivesApp(
                             viewModel = vm,
                             isGuest = activeSession.isGuest,
                             isLocalGuest = activeSession.isLocalGuest,
                             pendingOAuthUri = pendingOAuthUri,
                             onOAuthUriConsumed = { pendingOAuthUri = null },
-                            onGoogleConnected = {
+                            onGoogleConnected = { message ->
                                 guestStore.clearGuestSession()
+                                pendingBanner = message
                                 authRevision++
                                 session = computeSession()
                                 vm.syncProfileAfterGoogleLink()
                             },
                             onSignOutComplete = {
                                 pendingOAuthUri = null
+                                pendingBanner = null
                                 userInteractedWithAuth = true
                                 guestStore.clearGuestSession()
                                 authRevision++

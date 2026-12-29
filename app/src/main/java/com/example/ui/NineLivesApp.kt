@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.StorageAccountDoc
@@ -106,7 +107,7 @@ fun NineLivesApp(
     isLocalGuest: Boolean,
     pendingOAuthUri: Uri?,
     onOAuthUriConsumed: () -> Unit,
-    onGoogleConnected: () -> Unit,
+    onGoogleConnected: (String) -> Unit,
     onSignOutComplete: () -> Unit
 ) {
     val context = LocalContext.current
@@ -160,6 +161,7 @@ fun NineLivesApp(
     var permanentDeleteFolder by remember { mutableStateOf<VirtualFolderDoc?>(null) }
     var accountToDisconnect by remember { mutableStateOf<StorageAccountDoc?>(null) }
     var pendingDownloadFileId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDownloadUri by rememberSaveable { mutableStateOf<String?>(null) }
 
     val selectedFileForInfo = remember(selectedFileIdForInfo, files) {
         selectedFileIdForInfo?.let { id -> files.firstOrNull { it.id == id && !it.trashed } }
@@ -185,6 +187,22 @@ fun NineLivesApp(
         }
     }
 
+    // Execute pending download once filesState is loaded (survives activity recreation)
+    LaunchedEffect(filesState, pendingDownloadFileId, pendingDownloadUri) {
+        val fileId = pendingDownloadFileId
+        val uriStr = pendingDownloadUri
+        if (fileId != null && uriStr != null && filesState is DataState.Success) {
+            val file = (filesState as DataState.Success<List<UnifiedFileDoc>>).data.firstOrNull { it.id == fileId }
+            if (file != null) {
+                viewModel.downloadFileToUri(file, uriStr.toUri())
+            } else {
+                viewModel.showBanner("File no longer available.", isError = true)
+            }
+            pendingDownloadFileId = null
+            pendingDownloadUri = null
+        }
+    }
+
     // Forward incoming OAuth PKCE redirect URIs cleanly
     LaunchedEffect(pendingOAuthUri) {
         if (pendingOAuthUri != null) {
@@ -203,8 +221,7 @@ fun NineLivesApp(
                 onAuthSuccess = { linked ->
                     isConnectingGoogle = false
                     showProfileSheet = false
-                    onGoogleConnected()
-                    viewModel.showBanner(if (linked) "Google linked." else "Signed in with Google.")
+                    onGoogleConnected(if (linked) "Google linked." else "Signed in with Google.")
                 },
                 onAuthError = { msg ->
                     isConnectingGoogle = false
@@ -226,7 +243,7 @@ fun NineLivesApp(
             viewModel.enqueueUpload(
                 uris = uris,
                 manualAccountId = pendingManualUploadAccountId,
-                targetFolderId = currentFolderId
+                targetFolderId = if (selectedTab == NineLivesTab.FILES && !showRecentOverlay) currentFolderId else null
             )
             showUploadSheet = true
         }
@@ -237,11 +254,12 @@ fun NineLivesApp(
     val downloadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
     ) { destUri ->
-        val file = pendingDownloadFileId?.let { id -> files.firstOrNull { it.id == id } }
-        if (destUri != null && file != null) {
-            viewModel.downloadFileToUri(file, destUri)
+        if (destUri != null && pendingDownloadFileId != null) {
+            pendingDownloadUri = destUri.toString()
+        } else {
+            pendingDownloadFileId = null
+            pendingDownloadUri = null
         }
-        pendingDownloadFileId = null
     }
 
     // Back handler for nested Explorer folders & secondary views
@@ -545,6 +563,7 @@ fun NineLivesApp(
             onMove = { selectedFileIdForInfo = null; fileToMove = file },
             onDownload = {
                 selectedFileIdForInfo = null
+                pendingDownloadUri = null
                 pendingDownloadFileId = file.id
                 val exportName = if (file.mimeType.startsWith("application/vnd.google-apps.") && !file.name.endsWith(".pdf")) {
                     "${file.name}.pdf"
@@ -554,7 +573,7 @@ fun NineLivesApp(
             onOpenInDrive = {
                 selectedFileIdForInfo = null
                 val link = file.webViewLink
-                val parsed = link?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                val parsed = link?.let { runCatching { it.toUri() }.getOrNull() }
                 if (parsed != null && (parsed.scheme == "https" || parsed.scheme == "http")) {
                     try {
                         context.startActivity(Intent(Intent.ACTION_VIEW, parsed))
