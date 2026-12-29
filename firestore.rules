@@ -1,0 +1,318 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalTimestamp(data, field) {
+      return !(field in data) || isValidTimestamp(data[field]);
+    }
+
+    function isValidRoutingStrategy(s) {
+      return s in ['AUTOMATIC', 'LEAST_USED', 'MOST_FREE_SPACE', 'MANUAL'];
+    }
+
+    function isValidAccountStatus(s) {
+      return s in ['READY', 'NEEDS_REAUTH', 'DISCONNECTED', 'RATE_LIMITED', 'ERROR'];
+    }
+
+    function isValidQuotaStatus(s) {
+      return s in ['VERIFIED', 'UNKNOWN', 'UNAVAILABLE', 'FULL'];
+    }
+
+    function isValidSyncState(s) {
+      return s in ['IDLE', 'SYNCING', 'SYNCED', 'ERROR'];
+    }
+
+    function isValidFileCategory(s) {
+      return s in ['DOCUMENT', 'IMAGE', 'VIDEO', 'AUDIO', 'ARCHIVE', 'SPREADSHEET', 'PRESENTATION', 'PDF', 'OTHER'];
+    }
+
+    function isValidUploadStatus(s) {
+      return s in ['QUEUED', 'ROUTING', 'UPLOADING', 'PAUSED', 'COMPLETED', 'FAILED', 'CANCELLED'];
+    }
+
+    function isValidAuditSeverity(s) {
+      return s in ['INFO', 'WARNING', 'ERROR'];
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId == userId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 320 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        isValidOptionalString(data, 'avatarUrl', 1024) &&
+        isValidOptionalString(data, 'primaryAccountId', 128) &&
+        isValidRoutingStrategy(data.routingStrategy) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStorageAccount(data, userId) {
+      return data.userId == userId &&
+        data.googleEmail is string && data.googleEmail.size() >= 3 && data.googleEmail.size() <= 320 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        isValidOptionalString(data, 'avatarUrl', 1024) &&
+        data.accountColor is string && data.accountColor.size() >= 4 && data.accountColor.size() <= 16 &&
+        isValidAccountStatus(data.status) &&
+        isValidQuotaStatus(data.quotaStatus) &&
+        data.quotaLimitBytes is number && data.quotaLimitBytes >= 0 &&
+        data.quotaUsageBytes is number && data.quotaUsageBytes >= 0 &&
+        data.availableBytes is number && data.availableBytes >= 0 &&
+        isValidSyncState(data.syncState) &&
+        isValidOptionalString(data, 'syncCursor', 512) &&
+        data.primaryAccount is bool &&
+        isValidOptionalString(data, 'lastErrorMessage', 1000) &&
+        isValidOptionalTimestamp(data, 'lastSyncedAt') &&
+        isValidOptionalTimestamp(data, 'lastQuotaCheckedAt') &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidVirtualFolder(data, userId) {
+      return data.userId == userId &&
+        data.storageAccountId is string && isValidId(data.storageAccountId) &&
+        data.providerFolderId is string && data.providerFolderId.size() >= 1 && data.providerFolderId.size() <= 256 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 512 &&
+        isValidOptionalString(data, 'parentFolderId', 128) &&
+        isValidOptionalString(data, 'providerParentId', 256) &&
+        data.virtualPath is string && data.virtualPath.size() >= 1 && data.virtualPath.size() <= 2048 &&
+        data.trashed is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUnifiedFile(data, userId) {
+      return data.userId == userId &&
+        data.storageAccountId is string && isValidId(data.storageAccountId) &&
+        data.providerFileId is string && data.providerFileId.size() >= 1 && data.providerFileId.size() <= 256 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 512 &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 255 &&
+        isValidFileCategory(data.category) &&
+        data.sizeBytes is number && data.sizeBytes >= 0 &&
+        isValidOptionalString(data, 'folderId', 128) &&
+        isValidOptionalString(data, 'providerParentId', 256) &&
+        data.virtualPath is string && data.virtualPath.size() >= 1 && data.virtualPath.size() <= 2048 &&
+        isValidOptionalString(data, 'webViewLink', 1024) &&
+        isValidOptionalString(data, 'thumbnailLink', 1024) &&
+        isValidOptionalString(data, 'md5Checksum', 128) &&
+        data.trashed is bool &&
+        (!('driveModifiedEpochMs' in data) || (data.driveModifiedEpochMs is number && data.driveModifiedEpochMs >= 0)) &&
+        isValidOptionalTimestamp(data, 'trashedAt') &&
+        isValidOptionalTimestamp(data, 'syncedAt') &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUploadSession(data, userId) {
+      return data.userId == userId &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 512 &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 255 &&
+        data.totalBytes is number && data.totalBytes >= 0 &&
+        data.uploadedBytes is number && data.uploadedBytes >= 0 &&
+        isValidOptionalString(data, 'targetAccountId', 128) &&
+        isValidOptionalString(data, 'targetAccountEmail', 320) &&
+        isValidOptionalString(data, 'targetFolderId', 128) &&
+        isValidOptionalString(data, 'providerFileId', 256) &&
+        isValidUploadStatus(data.status) &&
+        data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 50 &&
+        data.dedupeKey is string && data.dedupeKey.size() >= 1 && data.dedupeKey.size() <= 256 &&
+        isValidOptionalString(data, 'errorMessage', 1000) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAuditLog(data, userId) {
+      return data.userId == userId &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 100 &&
+        isValidAuditSeverity(data.severity) &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
+        isValidOptionalString(data, 'accountId', 128) &&
+        isValidOptionalString(data, 'fileId', 128) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) && isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'email', 'displayName', 'routingStrategy', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'email', 'displayName', 'avatarUrl', 'primaryAccountId', 'routingStrategy', 'createdAt', 'updatedAt']) &&
+        isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) && isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'primaryAccountId', 'routingStrategy', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /storageAccounts/{accountId} {
+        allow get: if isOwner(userId) && isValidId(accountId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(accountId) &&
+          incoming().keys().hasAll([
+            'userId', 'googleEmail', 'displayName', 'accountColor', 'status',
+            'quotaStatus', 'quotaLimitBytes', 'quotaUsageBytes', 'availableBytes',
+            'syncState', 'primaryAccount', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'googleEmail', 'displayName', 'avatarUrl', 'accountColor', 'status',
+            'quotaStatus', 'quotaLimitBytes', 'quotaUsageBytes', 'availableBytes',
+            'syncState', 'syncCursor', 'primaryAccount', 'lastErrorMessage',
+            'lastSyncedAt', 'lastQuotaCheckedAt', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidStorageAccount(incoming(), userId);
+
+        allow update: if isOwner(userId) && isValidId(accountId) &&
+          isValidStorageAccount(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'googleEmail', 'displayName', 'avatarUrl', 'accountColor', 'status',
+            'quotaStatus', 'quotaLimitBytes', 'quotaUsageBytes', 'availableBytes',
+            'syncState', 'syncCursor', 'primaryAccount', 'lastErrorMessage',
+            'lastSyncedAt', 'lastQuotaCheckedAt', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(accountId);
+      }
+
+      match /folders/{folderId} {
+        allow get: if isOwner(userId) && isValidId(folderId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(folderId) &&
+          incoming().keys().hasAll([
+            'userId', 'storageAccountId', 'providerFolderId', 'name',
+            'virtualPath', 'trashed', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'storageAccountId', 'providerFolderId', 'name',
+            'parentFolderId', 'providerParentId', 'virtualPath', 'trashed',
+            'createdAt', 'updatedAt'
+          ]) &&
+          isValidVirtualFolder(incoming(), userId);
+
+        allow update: if isOwner(userId) && isValidId(folderId) &&
+          isValidVirtualFolder(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().storageAccountId == existing().storageAccountId &&
+          incoming().providerFolderId == existing().providerFolderId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'parentFolderId', 'providerParentId', 'virtualPath', 'trashed', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(folderId);
+      }
+
+      match /files/{fileId} {
+        allow get: if isOwner(userId) && isValidId(fileId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(fileId) &&
+          incoming().keys().hasAll([
+            'userId', 'storageAccountId', 'providerFileId', 'name', 'mimeType',
+            'category', 'sizeBytes', 'virtualPath', 'trashed', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'storageAccountId', 'providerFileId', 'name', 'mimeType',
+            'category', 'sizeBytes', 'folderId', 'providerParentId', 'virtualPath',
+            'webViewLink', 'thumbnailLink', 'md5Checksum', 'trashed',
+            'driveModifiedEpochMs', 'trashedAt', 'syncedAt', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidUnifiedFile(incoming(), userId);
+
+        allow update: if isOwner(userId) && isValidId(fileId) &&
+          isValidUnifiedFile(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().storageAccountId == existing().storageAccountId &&
+          incoming().providerFileId == existing().providerFileId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'mimeType', 'category', 'sizeBytes', 'folderId', 'providerParentId',
+            'virtualPath', 'webViewLink', 'thumbnailLink', 'md5Checksum', 'trashed',
+            'driveModifiedEpochMs', 'trashedAt', 'syncedAt', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(fileId);
+      }
+
+      match /uploadSessions/{sessionId} {
+        allow get: if isOwner(userId) && isValidId(sessionId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(sessionId) &&
+          incoming().keys().hasAll([
+            'userId', 'fileName', 'mimeType', 'totalBytes', 'uploadedBytes',
+            'status', 'retryCount', 'dedupeKey', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'fileName', 'mimeType', 'totalBytes', 'uploadedBytes',
+            'targetAccountId', 'targetAccountEmail', 'targetFolderId', 'providerFileId',
+            'status', 'retryCount', 'dedupeKey', 'errorMessage', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidUploadSession(incoming(), userId);
+
+        allow update: if isOwner(userId) && isValidId(sessionId) &&
+          isValidUploadSession(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().dedupeKey == existing().dedupeKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'uploadedBytes', 'targetAccountId', 'targetAccountEmail', 'targetFolderId',
+            'providerFileId', 'status', 'retryCount', 'errorMessage', 'updatedAt'
+          ]);
+
+        allow delete: if isOwner(userId) && isValidId(sessionId);
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) && isValidId(logId) &&
+          incoming().keys().hasAll(['userId', 'action', 'severity', 'message', 'createdAt']) &&
+          incoming().keys().hasOnly(['userId', 'action', 'severity', 'message', 'accountId', 'fileId', 'createdAt']) &&
+          isValidAuditLog(incoming(), userId);
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+    }
+  }
+}

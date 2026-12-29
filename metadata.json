@@ -1,0 +1,6 @@
+{
+  "name": "Nine Lives",
+  "description": "Unified cloud storage manager that connects and manages up to nine Google Drive accounts through a single virtual filesystem, quota-verified storage router, incremental sync, and resumable uploads.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

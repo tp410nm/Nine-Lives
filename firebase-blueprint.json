@@ -1,0 +1,211 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Nine Lives user preferences and primary storage account selection.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "email": { "type": "string", "description": "User email address from Google Sign-In." },
+        "displayName": { "type": "string", "description": "Display name of the user." },
+        "avatarUrl": { "type": "string", "description": "Optional profile photo URL." },
+        "primaryAccountId": { "type": "string", "description": "Optional ID of preferred primary storage account." },
+        "routingStrategy": {
+          "type": "string",
+          "enum": ["AUTOMATIC", "LEAST_USED", "MOST_FREE_SPACE", "MANUAL"],
+          "description": "Storage routing strategy for new uploads."
+        },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "email", "displayName", "routingStrategy", "createdAt", "updatedAt"]
+    },
+    "StorageAccount": {
+      "title": "StorageAccount",
+      "description": "Non-secret metadata for a connected Google Drive account. OAuth tokens are never stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "googleEmail": { "type": "string" },
+        "displayName": { "type": "string" },
+        "avatarUrl": { "type": "string" },
+        "accountColor": { "type": "string", "description": "Hex accent color used in pool allocation bars." },
+        "status": {
+          "type": "string",
+          "enum": ["READY", "NEEDS_REAUTH", "DISCONNECTED", "RATE_LIMITED", "ERROR"]
+        },
+        "quotaStatus": {
+          "type": "string",
+          "enum": ["VERIFIED", "UNKNOWN", "UNAVAILABLE", "FULL"]
+        },
+        "quotaLimitBytes": { "type": "number" },
+        "quotaUsageBytes": { "type": "number" },
+        "availableBytes": { "type": "number" },
+        "syncState": {
+          "type": "string",
+          "enum": ["IDLE", "SYNCING", "SYNCED", "ERROR"]
+        },
+        "syncCursor": { "type": "string", "description": "Google Drive Changes API startPageToken." },
+        "primaryAccount": { "type": "boolean" },
+        "lastErrorMessage": { "type": "string" },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "lastQuotaCheckedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "googleEmail",
+        "displayName",
+        "accountColor",
+        "status",
+        "quotaStatus",
+        "quotaLimitBytes",
+        "quotaUsageBytes",
+        "availableBytes",
+        "syncState",
+        "primaryAccount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VirtualFolder": {
+      "title": "VirtualFolder",
+      "description": "Synchronized folder metadata preserved across incremental sync and non-destructive disconnects.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "storageAccountId": { "type": "string" },
+        "providerFolderId": { "type": "string" },
+        "name": { "type": "string" },
+        "parentFolderId": { "type": "string" },
+        "providerParentId": { "type": "string" },
+        "virtualPath": { "type": "string" },
+        "trashed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "storageAccountId", "providerFolderId", "name", "virtualPath", "trashed", "createdAt", "updatedAt"]
+    },
+    "UnifiedFile": {
+      "title": "UnifiedFile",
+      "description": "Synchronized Google Drive file metadata keyed stably by storageAccountId and providerFileId.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "storageAccountId": { "type": "string" },
+        "providerFileId": { "type": "string" },
+        "name": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["DOCUMENT", "IMAGE", "VIDEO", "AUDIO", "ARCHIVE", "SPREADSHEET", "PRESENTATION", "PDF", "OTHER"]
+        },
+        "sizeBytes": { "type": "number" },
+        "folderId": { "type": "string" },
+        "providerParentId": { "type": "string" },
+        "virtualPath": { "type": "string" },
+        "webViewLink": { "type": "string" },
+        "thumbnailLink": { "type": "string" },
+        "md5Checksum": { "type": "string" },
+        "trashed": { "type": "boolean" },
+        "driveModifiedEpochMs": { "type": "number" },
+        "trashedAt": { "type": "string", "format": "date-time" },
+        "syncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "storageAccountId",
+        "providerFileId",
+        "name",
+        "mimeType",
+        "category",
+        "sizeBytes",
+        "virtualPath",
+        "trashed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UploadSession": {
+      "title": "UploadSession",
+      "description": "Upload queue metadata synced for visibility across devices. Resumable URLs stay encrypted/local in Room.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "fileName": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "totalBytes": { "type": "number" },
+        "uploadedBytes": { "type": "number" },
+        "targetAccountId": { "type": "string" },
+        "targetAccountEmail": { "type": "string" },
+        "targetFolderId": { "type": "string" },
+        "providerFileId": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["QUEUED", "ROUTING", "UPLOADING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED"]
+        },
+        "retryCount": { "type": "number" },
+        "dedupeKey": { "type": "string" },
+        "errorMessage": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "fileName",
+        "mimeType",
+        "totalBytes",
+        "uploadedBytes",
+        "status",
+        "retryCount",
+        "dedupeKey",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only operational audit record for account connections, syncs, uploads, and file mutations.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "action": { "type": "string" },
+        "severity": { "type": "string", "enum": ["INFO", "WARNING", "ERROR"] },
+        "message": { "type": "string" },
+        "accountId": { "type": "string" },
+        "fileId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "action", "severity", "message", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and routing preferences."
+    },
+    "/users/{userId}/storageAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/StorageAccount" },
+      "description": "Connected Google Drive accounts (up to 9). No OAuth credentials stored."
+    },
+    "/users/{userId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/VirtualFolder" },
+      "description": "Nested virtual folder hierarchy linked by providerFolderId."
+    },
+    "/users/{userId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/UnifiedFile" },
+      "description": "Unified virtual file index across connected Drive accounts."
+    },
+    "/users/{userId}/uploadSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/UploadSession" },
+      "description": "Resumable upload queue tracking entries."
+    },
+    "/users/{userId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only audit log entries."
+    }
+  }
+}
